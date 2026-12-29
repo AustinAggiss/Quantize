@@ -53,8 +53,11 @@ typedef struct {
 
     struct spa_video_info_raw format;
     uint64_t modifier;
+    uint32_t target_fps;
     bool has_format;
     bool use_dmabuf;
+    bool ever_streamed;
+    char last_err[256];
     uint64_t *allowed_mods;
     size_t n_allowed_mods;
 
@@ -440,15 +443,31 @@ static uint32_t spa_fmt_to_drm(uint32_t fmt, uint32_t *swap_rb) {
     }
 }
 
+static const struct spa_pod *build_video_format_pod(
+    struct spa_pod_builder *b, uint32_t fps,
+    const uint64_t *mods, size_t n_mods, bool with_modifiers, bool dont_fixate
+);
+
 static void on_pw_state_changed(void *userdata, enum pw_stream_state old, enum pw_stream_state state, const char *error) {
-    (void)old; (void)error;
+    (void)old;
     OcCapture *cap = (OcCapture *)userdata;
     pthread_mutex_lock(&cap->lock);
-    if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED) {
-        cap->lost = true;
-        pthread_cond_broadcast(&cap->cond);
-    } else if (state == PW_STREAM_STATE_STREAMING) {
+    if (state == PW_STREAM_STATE_STREAMING) {
+        cap->ever_streamed = true;
         cap->lost = false;
+        pthread_cond_broadcast(&cap->cond);
+    } else if (state == PW_STREAM_STATE_ERROR) {
+        cap->lost = true;
+        if (error && error[0]) {
+            snprintf(cap->last_err, sizeof(cap->last_err), "PipeWire stream error: %s", error);
+        } else {
+            snprintf(cap->last_err, sizeof(cap->last_err), "PipeWire stream error");
+        }
+        pthread_cond_broadcast(&cap->cond);
+    } else if (state == PW_STREAM_STATE_UNCONNECTED && cap->ever_streamed) {
+        cap->lost = true;
+        snprintf(cap->last_err, sizeof(cap->last_err), "PipeWire stream disconnected");
+        pthread_cond_broadcast(&cap->cond);
     }
     pthread_mutex_unlock(&cap->lock);
 }
@@ -466,7 +485,46 @@ static void on_pw_param_changed(void *userdata, uint32_t id, const struct spa_po
     bool has_mod = false;
     const struct spa_pod_prop *mod_prop = spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_modifier);
     if (mod_prop) {
-        if (spa_pod_get_long(&mod_prop->value, (int64_t *)&mod) == 0) {
+        /* If PipeWire left the modifier unfixated (DONT_FIXATE), pick one concrete modifier and fixate now! */
+        if (mod_prop->flags & SPA_POD_PROP_FLAG_DONT_FIXATE) {
+            uint32_t n_vals = 0, choice = 0;
+            const void *vals = spa_pod_get_values(&mod_prop->value, &n_vals, &choice);
+            uint64_t chosen = DRM_FORMAT_MOD_LINEAR;
+            bool picked = false;
+            if (vals && n_vals > 0 && mod_prop->value.type == SPA_TYPE_Choice) {
+                const int64_t *mvals = (const int64_t *)vals;
+                /* Prefer a concrete non-INVALID, non-LINEAR tiled GPU modifier when available */
+                for (uint32_t i = 0; i < n_vals; i++) {
+                    uint64_t m = (uint64_t)mvals[i];
+                    if (m != (uint64_t)DRM_FORMAT_MOD_INVALID && m != (uint64_t)DRM_FORMAT_MOD_LINEAR) {
+                        chosen = m;
+                        picked = true;
+                        break;
+                    }
+                }
+                if (!picked) {
+                    for (uint32_t i = 0; i < n_vals; i++) {
+                        uint64_t m = (uint64_t)mvals[i];
+                        if (m != (uint64_t)DRM_FORMAT_MOD_INVALID) {
+                            chosen = m;
+                            picked = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            uint8_t fbuf[2048];
+            struct spa_pod_builder fb = SPA_POD_BUILDER_INIT(fbuf, sizeof(fbuf));
+            const struct spa_pod *fparams[2];
+            int fn = 0;
+            if (picked) {
+                fparams[fn++] = build_video_format_pod(&fb, cap->target_fps, &chosen, 1, true, false);
+            }
+            fparams[fn++] = build_video_format_pod(&fb, cap->target_fps, NULL, 0, false, false);
+            pw_stream_update_params(cap->stream, fparams, fn);
+            return;
+        }
+        if (spa_pod_get_long(&mod_prop->value, (int64_t *)&mod) == 0 && mod != (uint64_t)DRM_FORMAT_MOD_INVALID) {
             has_mod = true;
         }
     }
@@ -476,6 +534,7 @@ static void on_pw_param_changed(void *userdata, uint32_t id, const struct spa_po
     cap->modifier = mod;
     cap->has_format = true;
     cap->use_dmabuf = has_mod;
+    pthread_cond_broadcast(&cap->cond);
     pthread_mutex_unlock(&cap->lock);
 
     uint8_t buf[1024];
@@ -590,7 +649,7 @@ static const struct pw_stream_events stream_events = {
 
 static const struct spa_pod *build_video_format_pod(
     struct spa_pod_builder *b, uint32_t fps,
-    const uint64_t *mods, size_t n_mods, bool with_modifiers
+    const uint64_t *mods, size_t n_mods, bool with_modifiers, bool dont_fixate
 ) {
     struct spa_pod_frame f[2];
     spa_pod_builder_push_object(b, &f[0], SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
@@ -605,21 +664,20 @@ static const struct spa_pod *build_video_format_pod(
             SPA_VIDEO_FORMAT_RGBx),
         0);
 
-    if (with_modifiers) {
-        spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_modifier,
-            SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
-        spa_pod_builder_push_choice(b, &f[1], SPA_CHOICE_Enum, 0);
-        if (n_mods > 0) {
+    if (with_modifiers && n_mods > 0) {
+        if (dont_fixate && n_mods > 1) {
+            spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_modifier,
+                SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
+            spa_pod_builder_push_choice(b, &f[1], SPA_CHOICE_Enum, 0);
             spa_pod_builder_long(b, (int64_t)mods[0]);
             for (size_t i = 0; i < n_mods; i++) {
                 spa_pod_builder_long(b, (int64_t)mods[i]);
             }
+            spa_pod_builder_pop(b, &f[1]);
         } else {
-            spa_pod_builder_long(b, (int64_t)DRM_FORMAT_MOD_INVALID);
-            spa_pod_builder_long(b, (int64_t)DRM_FORMAT_MOD_INVALID);
-            spa_pod_builder_long(b, (int64_t)DRM_FORMAT_MOD_LINEAR);
+            spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY);
+            spa_pod_builder_long(b, (int64_t)mods[0]);
         }
-        spa_pod_builder_pop(b, &f[1]);
     }
 
     spa_pod_builder_add(b,
@@ -656,6 +714,7 @@ OcCapture *oc_cap_open_wayland(
     OcCapture *cap = calloc(1, sizeof(OcCapture));
     if (!cap) return NULL;
     cap->pw_fd = -1;
+    cap->target_fps = fps;
     pthread_mutex_init(&cap->lock, NULL);
     pthread_cond_init(&cap->cond, NULL);
 
@@ -708,11 +767,14 @@ OcCapture *oc_cap_open_wayland(
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
     const struct spa_pod *params[2];
     int n_params = 0;
-    params[n_params++] = build_video_format_pod(&b, fps, mods, n_mods, true);
-    params[n_params++] = build_video_format_pod(&b, fps, NULL, 0, false);
+    if (mods && n_mods > 0) {
+        params[n_params++] = build_video_format_pod(&b, fps, mods, n_mods, true, true);
+    }
+    params[n_params++] = build_video_format_pod(&b, fps, NULL, 0, false, false);
 
+    /* Never set PW_STREAM_FLAG_MAP_BUFFERS with DMA-BUF: tiled VRAM buffers are not CPU-mappable! */
     if (pw_stream_connect(cap->stream, PW_DIRECTION_INPUT, node_id,
-            PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
+            PW_STREAM_FLAG_AUTOCONNECT,
             params, n_params) < 0) {
         pw_thread_loop_unlock(cap->loop);
         snprintf(err_buf, err_cap, "pw_stream_connect failed");
@@ -720,15 +782,22 @@ OcCapture *oc_cap_open_wayland(
     }
     pw_thread_loop_unlock(cap->loop);
 
-    /* Wait up to 4 seconds for first format/frame */
+    /* Wait up to 4 seconds for negotiated format (and initial frame if screen changes) */
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
     deadline.tv_sec += 4;
     pthread_mutex_lock(&cap->lock);
-    while (!cap->has_new_frame && !cap->lost) {
+    while (!cap->has_format && !cap->lost) {
         if (pthread_cond_timedwait(&cap->cond, &cap->lock, &deadline) == ETIMEDOUT) break;
     }
+    bool failed = cap->lost;
+    if (failed) {
+        snprintf(err_buf, err_cap, "%s", cap->last_err[0] ? cap->last_err : "PipeWire stream failed during negotiation");
+    }
     pthread_mutex_unlock(&cap->lock);
+    if (failed) {
+        goto fail;
+    }
     return cap;
 
 fail:

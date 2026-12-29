@@ -758,6 +758,14 @@ pub fn run(again: bool, paused: bool) {
                     } else if cmd == "RELOAD" {
                         d.reload_settings();
                         "OK".into()
+                    } else if cmd == "RESET_SCREEN" {
+                        d.settings.restore_token.clear();
+                        let _ = d.settings.save();
+                        if !d.paused {
+                            d.stop_recorder();
+                            d.start_recorder();
+                        }
+                        "OK".into()
                     } else if cmd == "PAUSE" {
                         d.paused = !d.paused;
                         if d.paused { d.stop_recorder(); } else { d.start_recorder(); }

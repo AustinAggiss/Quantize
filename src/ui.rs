@@ -186,6 +186,10 @@ enum Action {
     RecordKeyListen,
     RecordKeyClear,
     CycleScreen,
+    SetScreen(String),
+    ResetWaylandScreen,
+    ScrollBarLib,
+    ScrollBarSet,
     ToggleDesktopAudio,
     CycleSoundDev,
     ToggleMic,
@@ -272,9 +276,14 @@ struct UiState {
     renaming: Option<(PathBuf, String)>,
     editing_len: Option<(usize, String)>,
 
-    // Scroll offsets
+    // Scroll offsets (smooth inertial target + current)
     lib_scroll: f32,
+    lib_scroll_target: f32,
+    lib_max_scroll: f32,
     set_scroll: f32,
+    set_scroll_target: f32,
+    set_max_scroll: f32,
+    scroll_tick: Instant,
 
     // Daemon status
     daemon_state: isize,
@@ -360,7 +369,12 @@ impl UiState {
             renaming: None,
             editing_len: None,
             lib_scroll: 0.0,
+            lib_scroll_target: 0.0,
+            lib_max_scroll: 0.0,
             set_scroll: 0.0,
+            set_scroll_target: 0.0,
+            set_max_scroll: 0.0,
+            scroll_tick: Instant::now(),
             daemon_state: 0,
             filled_ms: 0,
             size_kb: 0,
@@ -776,6 +790,7 @@ impl UiState {
             Action::GameFilter(g) => {
                 self.game_filter = g;
                 self.lib_scroll = 0.0;
+                self.lib_scroll_target = 0.0;
             }
             Action::OpenClip(p) => {
                 if self.mods.control_key() && self.page == Page::Library {
@@ -1073,6 +1088,16 @@ impl UiState {
                     self.editing_len = Some((i, fmt_len(k.seconds)));
                 }
             }
+            Action::SetScreen(id) => {
+                self.settings.screen = id;
+                self.save_settings();
+            }
+            Action::ResetWaylandScreen => {
+                self.settings.restore_token.clear();
+                let _ = self.settings.save();
+                self.send_daemon_cmd("RESET_SCREEN");
+                self.notify("Choose capture monitor in the KDE portal prompt", false);
+            }
             Action::SeekBar
             | Action::DragTrimA
             | Action::DragTrimB
@@ -1080,7 +1105,9 @@ impl UiState {
             | Action::QualitySlider
             | Action::MicVolSlider
             | Action::FpsSlider
-            | Action::KeyLengthSlider(_) => {}
+            | Action::KeyLengthSlider(_)
+            | Action::ScrollBarLib
+            | Action::ScrollBarSet => {}
         }
     }
 
@@ -1095,7 +1122,7 @@ impl UiState {
             | Action::MicVolSlider
             | Action::FpsSlider
             | Action::KeyLengthSlider(_) => CursorIcon::EwResize,
-            Action::DragGain => CursorIcon::NsResize,
+            Action::DragGain | Action::ScrollBarLib | Action::ScrollBarSet => CursorIcon::NsResize,
             Action::SearchBox | Action::KeyLengthEdit(_) => CursorIcon::Text,
             _ => CursorIcon::Pointer,
         };
@@ -1193,7 +1220,28 @@ impl UiState {
     }
 
     fn draw(&mut self, c: &mut Canvas) {
+        // Smooth frame-rate-independent inertial scroll easing
+        let sdt = self.scroll_tick.elapsed().as_secs_f32().min(0.05);
+        self.scroll_tick = Instant::now();
+        let sk = 1.0 - (-20.0 * sdt).exp();
+        let mut scrolling = false;
+        if (self.lib_scroll_target - self.lib_scroll).abs() > 0.25 {
+            self.lib_scroll += (self.lib_scroll_target - self.lib_scroll) * sk;
+            scrolling = true;
+        } else {
+            self.lib_scroll = self.lib_scroll_target;
+        }
+        if (self.set_scroll_target - self.set_scroll).abs() > 0.25 {
+            self.set_scroll += (self.set_scroll_target - self.set_scroll) * sk;
+            scrolling = true;
+        } else {
+            self.set_scroll = self.set_scroll_target;
+        }
+
         self.mo.frame();
+        if scrolling {
+            self.mo.busy = true;
+        }
         self.hits.clear();
         c.clear(FRAME);
 
@@ -1438,6 +1486,8 @@ impl UiState {
         let ch = th + 54.0;
         let rows = (vis.len() + cols - 1) / cols;
         let max_scroll = (rows as f32 * (ch + gap) - grid.h).max(0.0);
+        self.lib_max_scroll = max_scroll;
+        self.lib_scroll_target = self.lib_scroll_target.clamp(0.0, max_scroll);
         self.lib_scroll = self.lib_scroll.clamp(0.0, max_scroll);
 
         for (idx, clip) in vis.iter().enumerate() {
@@ -1518,6 +1568,17 @@ impl UiState {
             c.text(&sub, r(cx + 10.0, cy + th + 26.0, cw - 20.0, 18.0), 11.5, false, Al::L, SUB);
         }
         c.set_clip(None);
+
+        // Slim interactive scrollbar on the right edge of Library
+        if max_scroll > 1.0 {
+            let track = r(area.right() - 10.0, grid.y + 4.0, 6.0, grid.h - 8.0);
+            let view_frac = (grid.h / (grid.h + max_scroll)).clamp(0.12, 1.0);
+            let thumb_h = (track.h * view_frac).max(32.0);
+            let thumb_y = track.y + (self.lib_scroll / max_scroll) * (track.h - thumb_h);
+            let hov = self.hit_ex(r(track.x - 6.0, track.y, 16.0, track.h), Action::ScrollBarLib, CursorIcon::NsResize, None)
+                || self.dragging == Some(Action::ScrollBarLib);
+            c.fill(r(track.x, thumb_y, if hov { 6.0 } else { 4.0 }, thumb_h), 3.0, if hov { wa(0.45) } else { wa(0.20) });
+        }
     }
 
     fn draw_viewer(&mut self, c: &mut Canvas, area: R) {
@@ -1848,15 +1909,59 @@ impl UiState {
         self.slider(c, qbar, qf, Action::QualitySlider, Some("Encoding quality (1 – 100)"));
         y += 44.0;
 
-        // Screen picker & Replay RAM vs Disk
-        let scr_lbl = if self.settings.screen.is_empty() {
-            "Automatic (active game)".into()
-        } else {
-            self.screens.iter().find(|s| s.id == self.settings.screen).map_or(self.settings.screen.clone(), |s| format!("{} ({}x{} @ {}Hz)", s.name, s.w, s.h, s.hz))
-        };
-        c.text("Screen", r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
-        self.btn(c, r(x0 + 170.0, y, 300.0, 30.0), &scr_lbl, Some(icons::DEVICE_DESKTOP), false, false, Action::CycleScreen);
-        y += 40.0;
+        // Multi-Monitor & Auto Screen Selection
+        c.text("Capture screen", r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
+        let mut sx = x0 + 170.0;
+        let auto_on = self.settings.screen.is_empty();
+        self.btn_tip(
+            c,
+            r(sx, y, 138.0, 30.0),
+            "Automatic",
+            Some(icons::DEVICE_DESKTOP),
+            auto_on,
+            false,
+            Action::SetScreen(String::new()),
+            Some("Auto-selects primary / active game monitor seamlessly"),
+        );
+        sx += 146.0;
+        for scr in self.screens.clone() {
+            let lbl = format!("{} · {}x{}@{}Hz", scr.name, scr.w, scr.h, scr.hz);
+            let bw = (c.measure(&lbl, 12.0, false) + 28.0).clamp(120.0, 230.0);
+            if sx + bw > x0 + col_w {
+                y += 36.0;
+                sx = x0 + 170.0;
+            }
+            let active = self.settings.screen == scr.id;
+            self.btn_tip(
+                c,
+                r(sx, y, bw, 30.0),
+                &lbl,
+                None,
+                active,
+                false,
+                Action::SetScreen(scr.id),
+                Some("Lock recording to this monitor"),
+            );
+            sx += bw + 8.0;
+        }
+        if std::env::var("WAYLAND_DISPLAY").map_or(false, |v| !v.is_empty()) {
+            let rw = 166.0;
+            if sx + rw > x0 + col_w {
+                y += 36.0;
+                sx = x0 + 170.0;
+            }
+            self.btn_tip(
+                c,
+                r(sx, y, rw, 30.0),
+                "Change Wayland screen",
+                Some(icons::REFRESH),
+                false,
+                false,
+                Action::ResetWaylandScreen,
+                Some("Open KDE portal picker once to switch Wayland capture monitor"),
+            );
+        }
+        y += 42.0;
 
         c.text("Replay buffer on disk (low RAM)", r(x0, y, 320.0, 28.0), 13.0, false, Al::L, TEXT);
         self.toggle(c, r(x0 + col_w - 46.0, y + 2.0, 46.0, 24.0), self.settings.disk, Action::ToggleDisk);
@@ -1989,8 +2094,21 @@ impl UiState {
         y += 60.0;
 
         let max_scroll = ((y + self.set_scroll) - area.bottom()).max(0.0);
+        self.set_max_scroll = max_scroll;
+        self.set_scroll_target = self.set_scroll_target.clamp(0.0, max_scroll);
         self.set_scroll = self.set_scroll.clamp(0.0, max_scroll);
         c.set_clip(None);
+
+        // Slim interactive scrollbar thumb on the right edge
+        if max_scroll > 1.0 {
+            let track = r(area.right() - 10.0, area.y + 8.0, 6.0, area.h - 16.0);
+            let view_frac = (area.h / (area.h + max_scroll)).clamp(0.12, 1.0);
+            let thumb_h = (track.h * view_frac).max(32.0);
+            let thumb_y = track.y + (self.set_scroll / max_scroll) * (track.h - thumb_h);
+            let hov = self.hit_ex(r(track.x - 6.0, track.y, 16.0, track.h), Action::ScrollBarSet, CursorIcon::NsResize, None)
+                || self.dragging == Some(Action::ScrollBarSet);
+            c.fill(r(track.x, thumb_y, if hov { 6.0 } else { 4.0 }, thumb_h), 3.0, if hov { wa(0.45) } else { wa(0.20) });
+        }
     }
 
     fn draw_values(&mut self, c: &mut Canvas, area: R) {
@@ -2083,6 +2201,16 @@ impl UiState {
                     k.seconds = sec;
                     self.settings.set_keys(ks);
                 }
+            }
+            Action::ScrollBarLib => {
+                let vfrac = ((my - b.y) / b.h.max(1.0)).clamp(0.0, 1.0);
+                self.lib_scroll = vfrac * self.lib_max_scroll;
+                self.lib_scroll_target = self.lib_scroll;
+            }
+            Action::ScrollBarSet => {
+                let vfrac = ((my - b.y) / b.h.max(1.0)).clamp(0.0, 1.0);
+                self.set_scroll = vfrac * self.set_max_scroll;
+                self.set_scroll_target = self.set_scroll;
             }
             _ => {}
         }
@@ -2311,6 +2439,8 @@ struct UiApp {
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     canvas: Canvas,
+    dirty: bool,
+    last_redraw: Instant,
 }
 
 impl ApplicationHandler for UiApp {
@@ -2406,18 +2536,27 @@ impl ApplicationHandler for UiApp {
                 if self.state.dragging.is_some() {
                     self.state.apply_drag(self.state.mouse.0, self.state.mouse.1);
                 }
-                if let Some(ref w) = self.window { w.request_redraw(); }
+                self.dirty = true;
+                // Coalesce high-polling-rate (1000 Hz) mouse events to monitor cadence (~144 Hz)
+                if self.last_redraw.elapsed() >= Duration::from_millis(7) {
+                    if let Some(ref w) = self.window { w.request_redraw(); }
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => -y * 64.0,
-                    MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / self.state.scale,
+                    MouseScrollDelta::LineDelta(_, y) => -y * 88.0,
+                    MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / self.state.scale * 1.4,
                 };
                 match self.state.page {
-                    Page::Library => self.state.lib_scroll = (self.state.lib_scroll + dy).max(0.0),
-                    Page::Settings => self.state.set_scroll = (self.state.set_scroll + dy).max(0.0),
+                    Page::Library => {
+                        self.state.lib_scroll_target = (self.state.lib_scroll_target + dy).clamp(0.0, self.state.lib_max_scroll);
+                    }
+                    Page::Settings => {
+                        self.state.set_scroll_target = (self.state.set_scroll_target + dy).clamp(0.0, self.state.set_max_scroll);
+                    }
                     _ => {}
                 }
+                self.dirty = true;
                 if let Some(ref w) = self.window { w.request_redraw(); }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -2462,10 +2601,14 @@ impl ApplicationHandler for UiApp {
                                     | Action::MicVolSlider
                                     | Action::FpsSlider
                                     | Action::KeyLengthSlider(_)
+                                    | Action::ScrollBarLib
+                                    | Action::ScrollBarSet
                             ) {
                                 if matches!(act, Action::QualitySlider | Action::MicVolSlider | Action::FpsSlider | Action::KeyLengthSlider(_)) {
                                     // Convert padded hit rect back to visual bar bounds
                                     self.state.drag_bar = r(rect.x + 6.0, rect.y + 6.0, (rect.w - 12.0).max(1.0), (rect.h - 12.0).max(1.0));
+                                } else if matches!(act, Action::ScrollBarLib | Action::ScrollBarSet) {
+                                    self.state.drag_bar = rect;
                                 }
                                 self.state.dragging = Some(act);
                                 self.state.apply_drag(mx, my);
@@ -2494,6 +2637,8 @@ impl ApplicationHandler for UiApp {
                 if let Some(ref w) = self.window { w.request_redraw(); }
             }
             WindowEvent::RedrawRequested => {
+                self.dirty = false;
+                self.last_redraw = Instant::now();
                 if self.state.scale_dirty {
                     self.state.scale_dirty = false;
                     let sc = self.state.effective_scale();
@@ -2529,7 +2674,7 @@ impl ApplicationHandler for UiApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let mut redraw = self.state.poll_worker();
+        let mut redraw = self.dirty || self.state.poll_worker();
         if self.state.last_ipc.elapsed() >= Duration::from_millis(750) {
             self.state.poll_daemon();
         }
@@ -2541,14 +2686,11 @@ impl ApplicationHandler for UiApp {
         if self.state.mo.busy || self.state.dust.is_some() || self.state.snip.is_some() || self.state.scale_dirty {
             redraw = true;
         }
-        if redraw {
+        if redraw && self.last_redraw.elapsed() >= Duration::from_millis(6) {
             if let Some(ref w) = self.window { w.request_redraw(); }
         }
-        let wait_ms = if self.state.mo.busy || self.state.dragging.is_some() || self.state.player.as_ref().map_or(false, |p| p.playing) {
-            8
-        } else {
-            100
-        };
+        let active = self.dirty || self.state.mo.busy || self.state.dragging.is_some() || self.state.player.as_ref().map_or(false, |p| p.playing);
+        let wait_ms = if active { 7 } else { 100 };
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(wait_ms)));
     }
 }
@@ -2561,6 +2703,8 @@ pub fn run(updated: bool) {
         window: None,
         surface: None,
         canvas: Canvas::new(WIN.0 as u32, WIN.1 as u32, 1.0),
+        dirty: true,
+        last_redraw: Instant::now() - Duration::from_secs(1),
     };
     let _ = event_loop.run_app(&mut app);
 }

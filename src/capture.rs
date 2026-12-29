@@ -223,19 +223,30 @@ impl Capture {
         let raw = if is_wayland {
             let mods = if use_shader { VkConverter::query_modifiers() } else { vec![] };
             let mut settings = crate::settings::Settings::load();
-            let c_tok = CString::new(settings.restore_token.as_str()).unwrap_or_else(|_| CString::new("").unwrap());
-            let ptr = unsafe {
-                oc_cap_open_wayland(
-                    fps,
-                    c_tok.as_ptr(),
-                    if mods.is_empty() { std::ptr::null() } else { mods.as_ptr() },
-                    mods.len(),
-                    out_token.as_mut_ptr(),
-                    out_token.len(),
-                    err_buf.as_mut_ptr(),
-                    err_buf.len(),
-                )
+            let try_open = |tok: &str, out_tok: &mut [i8; 256], err: &mut [i8; 512]| -> *mut OcCaptureOpaque {
+                let c_tok = CString::new(tok).unwrap_or_else(|_| CString::new("").unwrap());
+                unsafe {
+                    oc_cap_open_wayland(
+                        fps,
+                        c_tok.as_ptr(),
+                        if mods.is_empty() { std::ptr::null() } else { mods.as_ptr() },
+                        mods.len(),
+                        out_tok.as_mut_ptr(),
+                        out_tok.len(),
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                }
             };
+            let mut ptr = try_open(&settings.restore_token, &mut out_token, &mut err_buf);
+            if ptr.is_null() && !settings.restore_token.is_empty() {
+                // Stale or revoked restore_token (e.g. monitor changed): clear and retry once cleanly
+                settings.restore_token.clear();
+                let _ = settings.save();
+                out_token.fill(0);
+                err_buf.fill(0);
+                ptr = try_open("", &mut out_token, &mut err_buf);
+            }
             if !ptr.is_null() {
                 let new_tok = unsafe { CStr::from_ptr(out_token.as_ptr()).to_string_lossy().into_owned() };
                 if !new_tok.is_empty() && new_tok != settings.restore_token {

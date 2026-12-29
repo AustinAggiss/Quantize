@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use std::collections::HashMap;
 use std::path::Path;
 use tiny_skia::{
     Color, FillRule, FilterQuality, GradientStop, LinearGradient, Paint, PathBuilder,
@@ -85,6 +86,15 @@ pub struct Img {
     pub px: Vec<u8>, // RGBA straight alpha
 }
 
+/// Cached rasterized glyph alpha bitmap for fast integer blitting.
+struct CachedGlyph {
+    dx: i32,
+    dy: i32,
+    w: i32,
+    h: i32,
+    alpha: Vec<u8>,
+}
+
 pub struct Canvas {
     pub pm: Pixmap,
     pub scale: f32,
@@ -92,6 +102,10 @@ pub struct Canvas {
     font_bold: FontRef<'static>,
     alpha: f32,
     clip: Option<R>,
+    clip_mask: Option<tiny_skia::Mask>,
+    img_mask: Option<tiny_skia::Mask>,
+    glyphs: HashMap<(bool, u16, u16), Option<CachedGlyph>>,
+    icon_paths: HashMap<usize, Option<tiny_skia::Path>>,
 }
 
 fn color_of(c: C, mul_a: f32) -> Color {
@@ -131,13 +145,30 @@ impl Canvas {
         let pm = Pixmap::new(w.max(1), h.max(1)).unwrap();
         let font_reg = FontRef::try_from_slice(FONTS[0]).expect("funnel-400.ttf");
         let font_bold = FontRef::try_from_slice(FONTS[1]).expect("funnel-600.ttf");
-        Canvas { pm, scale: scale.max(0.5), font_reg, font_bold, alpha: 1.0, clip: None }
+        Canvas {
+            pm,
+            scale: scale.max(0.5),
+            font_reg,
+            font_bold,
+            alpha: 1.0,
+            clip: None,
+            clip_mask: None,
+            img_mask: None,
+            glyphs: HashMap::with_capacity(512),
+            icon_paths: HashMap::with_capacity(64),
+        }
     }
 
     pub fn resize(&mut self, w: u32, h: u32, scale: f32) {
-        self.scale = scale.max(0.5);
+        let new_scale = scale.max(0.5);
+        if (self.scale - new_scale).abs() > 0.01 {
+            self.glyphs.clear();
+        }
+        self.scale = new_scale;
         if self.pm.width() != w.max(1) || self.pm.height() != h.max(1) {
             self.pm = Pixmap::new(w.max(1), h.max(1)).unwrap();
+            self.clip_mask = None;
+            self.img_mask = None;
         }
     }
 
@@ -149,35 +180,51 @@ impl Canvas {
         self.alpha = a.clamp(0.0, 1.0);
     }
 
+    /// Set or clear clipping rect — builds/reuses ONE cached `tiny_skia::Mask` instead of allocating per draw call!
     pub fn set_clip(&mut self, c: Option<R>) {
+        if self.clip == c && (c.is_none() || self.clip_mask.is_some()) {
+            return;
+        }
         self.clip = c;
+        let Some(cl) = c else {
+            return;
+        };
+        let sb = self.sc(cl);
+        let (pw, ph) = (self.pm.width(), self.pm.height());
+        let mask = self.clip_mask.get_or_insert_with(|| tiny_skia::Mask::new(pw, ph).unwrap());
+        mask.clear();
+        let x0 = (sb.x.floor() as i32).clamp(0, pw as i32) as usize;
+        let y0 = (sb.y.floor() as i32).clamp(0, ph as i32) as usize;
+        let x1 = (sb.right().ceil() as i32).clamp(0, pw as i32) as usize;
+        let y1 = (sb.bottom().ceil() as i32).clamp(0, ph as i32) as usize;
+        if x1 > x0 && y1 > y0 {
+            let data = mask.data_mut();
+            let pw_u = pw as usize;
+            for y in y0..y1 {
+                data[y * pw_u + x0..y * pw_u + x1].fill(255);
+            }
+        }
     }
 
     fn sc(&self, b: R) -> R {
         r(b.x * self.scale, b.y * self.scale, b.w * self.scale, b.h * self.scale)
     }
 
-    fn mask_for_clip(&self) -> Option<tiny_skia::Mask> {
-        let cl = self.clip?;
-        let sb = self.sc(cl);
-        let mut mask = tiny_skia::Mask::new(self.pm.width(), self.pm.height())?;
-        if let Some(path) = rounded_rect_path(sb, 0.0) {
-            mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
-            Some(mask)
-        } else {
-            None
-        }
-    }
-
     pub fn fill(&mut self, b: R, rad: f32, c: C) {
         if c.1 * self.alpha <= 0.001 { return; }
         let sb = self.sc(b);
+        if let Some(cl) = self.clip {
+            let sc = self.sc(cl);
+            if sb.right() <= sc.x || sb.x >= sc.right() || sb.bottom() <= sc.y || sb.y >= sc.bottom() {
+                return;
+            }
+        }
         let Some(path) = rounded_rect_path(sb, rad * self.scale) else { return };
         let mut paint = Paint::default();
         paint.set_color(color_of(c, self.alpha));
         paint.anti_alias = true;
-        let mask = self.mask_for_clip();
-        self.pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask.as_ref());
+        let mask = if self.clip.is_some() { self.clip_mask.as_ref() } else { None };
+        self.pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask);
     }
 
     pub fn fill_v(&mut self, b: R, rad: f32, top: C, bot: C) {
@@ -196,20 +243,26 @@ impl Canvas {
         ) else { return };
         let mut paint = Paint { shader, anti_alias: true, ..Default::default() };
         paint.anti_alias = true;
-        let mask = self.mask_for_clip();
-        self.pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask.as_ref());
+        let mask = if self.clip.is_some() { self.clip_mask.as_ref() } else { None };
+        self.pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask);
     }
 
     pub fn ring(&mut self, b: R, rad: f32, c: C, w: f32) {
         if c.1 * self.alpha <= 0.001 { return; }
         let sb = self.sc(b);
+        if let Some(cl) = self.clip {
+            let sc = self.sc(cl);
+            if sb.right() <= sc.x || sb.x >= sc.right() || sb.bottom() <= sc.y || sb.y >= sc.bottom() {
+                return;
+            }
+        }
         let Some(path) = rounded_rect_path(sb, rad * self.scale) else { return };
         let mut paint = Paint::default();
         paint.set_color(color_of(c, self.alpha));
         paint.anti_alias = true;
         let stroke = Stroke { width: (w * self.scale).max(1.0), ..Default::default() };
-        let mask = self.mask_for_clip();
-        self.pm.stroke_path(&path, &paint, &stroke, Transform::identity(), mask.as_ref());
+        let mask = if self.clip.is_some() { self.clip_mask.as_ref() } else { None };
+        self.pm.stroke_path(&path, &paint, &stroke, Transform::identity(), mask);
     }
 
     pub fn edge(&mut self, b: R, rad: f32, top: C, bot: C) {
@@ -228,15 +281,15 @@ impl Canvas {
         ) else { return };
         let paint = Paint { shader, anti_alias: true, ..Default::default() };
         let stroke = Stroke { width: self.scale.max(1.0), ..Default::default() };
-        let mask = self.mask_for_clip();
-        self.pm.stroke_path(&path, &paint, &stroke, Transform::identity(), mask.as_ref());
+        let mask = if self.clip.is_some() { self.clip_mask.as_ref() } else { None };
+        self.pm.stroke_path(&path, &paint, &stroke, Transform::identity(), mask);
     }
 
     pub fn shadow(&mut self, b: R, rad: f32, blur: f32, a: f32) {
-        for i in 1..=4 {
-            let f = i as f32 / 4.0;
-            let grow = blur * 0.45 * f;
-            self.fill(r(b.x - grow, b.y - grow * 0.5 + 3.0 * f, b.w + 2.0 * grow, b.h + 2.0 * grow), rad + grow * 0.5, C(0x000000, a * 0.16 * (1.1 - f)));
+        for i in 1..=2 {
+            let f = i as f32 / 2.0;
+            let grow = blur * 0.42 * f;
+            self.fill(r(b.x - grow, b.y - grow * 0.4 + 3.0 * f, b.w + 2.0 * grow, b.h + 2.0 * grow), rad + grow * 0.5, C(0x000000, a * 0.24 * (1.2 - f * 0.5)));
         }
     }
 
@@ -258,8 +311,8 @@ impl Canvas {
             line_cap: LineCap::Round,
             ..Default::default()
         };
-        let mask = self.mask_for_clip();
-        self.pm.stroke_path(&path, &paint, &stroke, Transform::identity(), mask.as_ref());
+        let mask = if self.clip.is_some() { self.clip_mask.as_ref() } else { None };
+        self.pm.stroke_path(&path, &paint, &stroke, Transform::identity(), mask);
     }
 
     pub fn dashed_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: C, w: f32) {
@@ -275,37 +328,56 @@ impl Canvas {
             dash: StrokeDash::new(vec![4.0 * self.scale, 4.0 * self.scale], 0.0),
             ..Default::default()
         };
-        let mask = self.mask_for_clip();
-        self.pm.stroke_path(&path, &paint, &stroke, Transform::identity(), mask.as_ref());
+        let mask = if self.clip.is_some() { self.clip_mask.as_ref() } else { None };
+        self.pm.stroke_path(&path, &paint, &stroke, Transform::identity(), mask);
     }
 
     pub fn circle(&mut self, cx: f32, cy: f32, rad: f32, c: C) {
+        if let Some(cl) = self.clip {
+            if cx + rad < cl.x || cx - rad > cl.right() || cy + rad < cl.y || cy - rad > cl.bottom() {
+                return;
+            }
+        }
         if let Some(path) = PathBuilder::from_circle(cx * self.scale, cy * self.scale, rad * self.scale) {
             let mut paint = Paint::default();
             paint.set_color(color_of(c, self.alpha));
             paint.anti_alias = true;
-            let mask = self.mask_for_clip();
-            self.pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask.as_ref());
+            let mask = if self.clip.is_some() { self.clip_mask.as_ref() } else { None };
+            self.pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask);
         }
     }
 
-    /// Draw a straight-alpha RGBA image scaled & rounded into `b`.
+    /// Draw an RGBA image scaled & rounded into `b` without per-frame full-screen mask allocations.
     pub fn image(&mut self, img: &Img, b: R, rad: f32) {
         if img.w == 0 || img.h == 0 || b.w <= 0.0 || b.h <= 0.0 {
             return;
         }
-        // Premultiply RGBA for tiny-skia
-        let mut premul = img.px.clone();
-        for px in premul.chunks_exact_mut(4) {
-            let a = px[3] as u32;
-            if a < 255 {
-                px[0] = (px[0] as u32 * a / 255) as u8;
-                px[1] = (px[1] as u32 * a / 255) as u8;
-                px[2] = (px[2] as u32 * a / 255) as u8;
+        let sb = self.sc(b);
+        if let Some(cl) = self.clip {
+            let sc = self.sc(cl);
+            if sb.right() <= sc.x || sb.x >= sc.right() || sb.bottom() <= sc.y || sb.y >= sc.bottom() {
+                return;
             }
         }
-        let Some(src) = PixmapRef::from_bytes(&premul, img.w, img.h) else { return };
-        let sb = self.sc(b);
+        let has_alpha = img.px.chunks_exact(4).take(64).any(|p| p[3] < 255)
+            || img.px.last().is_some_and(|&a| a < 255);
+        let premul_owned;
+        let src_bytes: &[u8] = if has_alpha {
+            let mut p = img.px.clone();
+            for px in p.chunks_exact_mut(4) {
+                let a = px[3] as u32;
+                if a < 255 {
+                    px[0] = (px[0] as u32 * a / 255) as u8;
+                    px[1] = (px[1] as u32 * a / 255) as u8;
+                    px[2] = (px[2] as u32 * a / 255) as u8;
+                }
+            }
+            premul_owned = p;
+            &premul_owned
+        } else {
+            &img.px
+        };
+        let Some(src) = PixmapRef::from_bytes(src_bytes, img.w, img.h) else { return };
         let sx = sb.w / img.w as f32;
         let sy = sb.h / img.h as f32;
         let tf = Transform::from_scale(sx, sy).post_translate(sb.x, sb.y);
@@ -314,13 +386,41 @@ impl Canvas {
             quality: FilterQuality::Bilinear,
             ..Default::default()
         };
-        let mut mask = tiny_skia::Mask::new(self.pm.width(), self.pm.height());
-        if let Some(ref mut m) = mask {
-            if let Some(p) = rounded_rect_path(sb, rad * self.scale) {
-                m.fill_path(&p, FillRule::Winding, true, Transform::identity());
+        if rad <= 0.5 {
+            let mask = if self.clip.is_some() { self.clip_mask.as_ref() } else { None };
+            self.pm.draw_pixmap(0, 0, src, &paint, tf, mask);
+            return;
+        }
+        let (pw, ph) = (self.pm.width(), self.pm.height());
+        let sc_clip = self.clip.map(|cl| self.sc(cl));
+        let sc_rad = rad * self.scale;
+        let mask = self.img_mask.get_or_insert_with(|| tiny_skia::Mask::new(pw, ph).unwrap());
+        let x0 = (sb.x.floor() as i32 - 2).clamp(0, pw as i32) as usize;
+        let y0 = (sb.y.floor() as i32 - 2).clamp(0, ph as i32) as usize;
+        let x1 = (sb.right().ceil() as i32 + 2).clamp(0, pw as i32) as usize;
+        let y1 = (sb.bottom().ceil() as i32 + 2).clamp(0, ph as i32) as usize;
+        if x1 > x0 && y1 > y0 {
+            let mdata = mask.data_mut();
+            let pw_u = pw as usize;
+            for y in y0..y1 {
+                mdata[y * pw_u + x0..y * pw_u + x1].fill(0);
             }
         }
-        self.pm.draw_pixmap(0, 0, src, &paint, tf, mask.as_ref());
+        if let Some(p) = rounded_rect_path(sb, sc_rad) {
+            mask.fill_path(&p, FillRule::Winding, true, Transform::identity());
+            if let Some(sc) = sc_clip {
+                let cy0 = (sc.y.floor() as i32).clamp(0, ph as i32) as usize;
+                let cy1 = (sc.bottom().ceil() as i32).clamp(0, ph as i32) as usize;
+                let mdata = mask.data_mut();
+                let pw_u = pw as usize;
+                for y in y0..y1 {
+                    if y < cy0 || y >= cy1 {
+                        mdata[y * pw_u + x0..y * pw_u + x1].fill(0);
+                    }
+                }
+            }
+        }
+        self.pm.draw_pixmap(0, 0, src, &paint, tf, self.img_mask.as_ref());
     }
 
     /// Draw raw premultiplied RGBA pixels (used by `dust::Dust` and `Snip`).
@@ -336,8 +436,8 @@ impl Canvas {
             quality: FilterQuality::Bilinear,
             ..Default::default()
         };
-        let mask = self.mask_for_clip();
-        self.pm.draw_pixmap(0, 0, src, &paint, tf, mask.as_ref());
+        let mask = if self.clip.is_some() { self.clip_mask.as_ref() } else { None };
+        self.pm.draw_pixmap(0, 0, src, &paint, tf, mask);
     }
 
     /// Measure text width in logical pixels.
@@ -357,18 +457,25 @@ impl Canvas {
         w
     }
 
-    /// Draw single-line text aligned inside `b` with ellipsis truncation when exceeding `b.w`.
+    /// Draw single-line text aligned inside `b` with glyph caching & fast integer alpha blitting.
     pub fn text(&mut self, text: &str, b: R, size: f32, bold: bool, align: Al, c: C) {
         if text.is_empty() || c.1 * self.alpha <= 0.001 || b.w <= 1.0 {
             return;
         }
-        let font = if bold { &self.font_bold } else { &self.font_reg };
-        let px_scale = PxScale::from(size * self.scale);
+        let sb = self.sc(b);
+        let clip_rect = self.clip.map(|cl| self.sc(cl));
+        if let Some(cl) = clip_rect {
+            if sb.right() <= cl.x || sb.x >= cl.right() || sb.bottom() <= cl.y || sb.y >= cl.bottom() {
+                return;
+            }
+        }
+        let px_size = (size * self.scale).max(4.0);
+        let size_q = (px_size * 4.0).round() as u16;
+        let px_scale = PxScale::from(size_q as f32 * 0.25);
+        let font = if bold { self.font_bold.clone() } else { self.font_reg.clone() };
         let scaled = font.as_scaled(px_scale);
 
-        // Truncate with ellipsis if wider than b.w
-        let max_w = b.w * self.scale;
-        let mut display = text.to_string();
+        let max_w = sb.w;
         let measure_px = |s: &str| -> f32 {
             let mut w = 0.0f32;
             let mut prev = None;
@@ -380,6 +487,7 @@ impl Canvas {
             }
             w
         };
+        let mut display = text.to_string();
         let mut tw = measure_px(&display);
         if tw > max_w && max_w > 12.0 {
             let ell = "…";
@@ -397,59 +505,88 @@ impl Canvas {
             }
         }
 
-        let sx = b.x * self.scale;
-        let sy = b.y * self.scale;
-        let sw = b.w * self.scale;
-        let sh = b.h * self.scale;
         let mut pen_x = match align {
-            Al::L => sx,
-            Al::C => sx + (sw - tw) * 0.5,
-            Al::R => sx + sw - tw,
+            Al::L => sb.x,
+            Al::C => sb.x + (sb.w - tw) * 0.5,
+            Al::R => sb.x + sb.w - tw,
         };
-        let baseline_y = sy + (sh + scaled.ascent() + scaled.descent()) * 0.5;
+        let baseline_y = (sb.y + (sb.h + scaled.ascent() + scaled.descent()) * 0.5).round() as i32;
 
-        let cr = ((c.0 >> 16) & 255) as f32;
-        let cg = ((c.0 >> 8) & 255) as f32;
-        let cb = (c.0 & 255) as f32;
-        let ca = (c.1 * self.alpha).clamp(0.0, 1.0);
+        let cr = ((c.0 >> 16) & 255) as u32;
+        let cg = ((c.0 >> 8) & 255) as u32;
+        let cb = (c.0 & 255) as u32;
+        let ca = ((c.1 * self.alpha).clamp(0.0, 1.0) * 255.0).round() as u32;
+        if ca == 0 { return; }
 
         let pm_w = self.pm.width() as i32;
         let pm_h = self.pm.height() as i32;
-        let clip_rect = self.clip.map(|cl| self.sc(cl));
-        let data = self.pm.data_mut();
+        let (cx0, cy0, cx1, cy1) = match clip_rect {
+            Some(cl) => (
+                (cl.x.floor() as i32).clamp(0, pm_w),
+                (cl.y.floor() as i32).clamp(0, pm_h),
+                (cl.right().ceil() as i32).clamp(0, pm_w),
+                (cl.bottom().ceil() as i32).clamp(0, pm_h),
+            ),
+            None => (0, 0, pm_w, pm_h),
+        };
+        if cx1 <= cx0 || cy1 <= cy0 { return; }
 
+        for ch in display.chars() {
+            let gid = font.glyph_id(ch);
+            let key = (bold, size_q, gid.0);
+            if !self.glyphs.contains_key(&key) {
+                let g = gid.with_scale_and_position(px_scale, ab_glyph::point(0.0, 0.0));
+                let entry = font.outline_glyph(g).map(|outlined| {
+                    let bb = outlined.px_bounds();
+                    let w = (bb.width().ceil() as i32).max(1);
+                    let h = (bb.height().ceil() as i32).max(1);
+                    let mut alpha = vec![0u8; (w * h) as usize];
+                    outlined.draw(|gx, gy, cov| {
+                        let a = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+                        let ix = gx as i32;
+                        let iy = gy as i32;
+                        if ix >= 0 && iy >= 0 && ix < w && iy < h {
+                            alpha[(iy * w + ix) as usize] = a;
+                        }
+                    });
+                    CachedGlyph { dx: bb.min.x.floor() as i32, dy: bb.min.y.floor() as i32, w, h, alpha }
+                });
+                self.glyphs.insert(key, entry);
+            }
+        }
+
+        let data = self.pm.data_mut();
+        let pm_w_u = pm_w as usize;
         let mut prev = None;
         for ch in display.chars() {
             let gid = font.glyph_id(ch);
             if let Some(p) = prev {
                 pen_x += scaled.kern(p, gid);
             }
-            let glyph = gid.with_scale_and_position(px_scale, ab_glyph::point(pen_x, baseline_y));
-            if let Some(outlined) = font.outline_glyph(glyph) {
-                let bb = outlined.px_bounds();
-                outlined.draw(|gx, gy, cov| {
-                    let px = bb.min.x as i32 + gx as i32;
-                    let py = bb.min.y as i32 + gy as i32;
-                    if px < 0 || py < 0 || px >= pm_w || py >= pm_h {
-                        return;
+            if let Some(Some(cg_bm)) = self.glyphs.get(&(bold, size_q, gid.0)) {
+                let ox = pen_x.round() as i32 + cg_bm.dx;
+                let oy = baseline_y + cg_bm.dy;
+                let y_start = (cy0 - oy).max(0);
+                let y_end = (cy1 - oy).min(cg_bm.h);
+                let x_start = (cx0 - ox).max(0);
+                let x_end = (cx1 - ox).min(cg_bm.w);
+                for gy in y_start..y_end {
+                    let py = (oy + gy) as usize;
+                    let src_row = (gy * cg_bm.w) as usize;
+                    let dst_row = py * pm_w_u;
+                    for gx in x_start..x_end {
+                        let cov = cg_bm.alpha[src_row + gx as usize] as u32;
+                        if cov == 0 { continue; }
+                        let a = (cov * ca + 127) / 255;
+                        if a == 0 { continue; }
+                        let inv = 255 - a;
+                        let idx = (dst_row + (ox + gx) as usize) * 4;
+                        data[idx]     = ((cr * a + data[idx] as u32 * inv + 127) / 255) as u8;
+                        data[idx + 1] = ((cg * a + data[idx + 1] as u32 * inv + 127) / 255) as u8;
+                        data[idx + 2] = ((cb * a + data[idx + 2] as u32 * inv + 127) / 255) as u8;
+                        data[idx + 3] = ((255 * a + data[idx + 3] as u32 * inv + 127) / 255) as u8;
                     }
-                    if let Some(cl) = clip_rect {
-                        if (px as f32) < cl.x || (py as f32) < cl.y || (px as f32) >= cl.right() || (py as f32) >= cl.bottom() {
-                            return;
-                        }
-                    }
-                    let a = (cov * ca).clamp(0.0, 1.0);
-                    if a <= 0.002 {
-                        return;
-                    }
-                    let idx = (py as usize * pm_w as usize + px as usize) * 4;
-                    let inv = 1.0 - a;
-                    // tiny-skia stores premultiplied RGBA
-                    data[idx]     = (cr * a + data[idx] as f32 * inv).min(255.0) as u8;
-                    data[idx + 1] = (cg * a + data[idx + 1] as f32 * inv).min(255.0) as u8;
-                    data[idx + 2] = (cb * a + data[idx + 2] as f32 * inv).min(255.0) as u8;
-                    data[idx + 3] = (255.0 * a + data[idx + 3] as f32 * inv).min(255.0) as u8;
-                });
+                }
             }
             pen_x += scaled.h_advance(gid);
             prev = Some(gid);
@@ -467,7 +604,18 @@ impl Canvas {
 
     fn icon_ex(&mut self, svg_d: &str, b: R, size: f32, c: C, filled: bool) {
         if c.1 * self.alpha <= 0.001 { return; }
-        let Some(path) = parse_svg_path(svg_d) else { return };
+        let sb = self.sc(b);
+        if let Some(cl) = self.clip {
+            let sc = self.sc(cl);
+            if sb.right() <= sc.x || sb.x >= sc.right() || sb.bottom() <= sc.y || sb.y >= sc.bottom() {
+                return;
+            }
+        }
+        let key = svg_d.as_ptr() as usize;
+        if !self.icon_paths.contains_key(&key) {
+            self.icon_paths.insert(key, parse_svg_path(svg_d));
+        }
+        let Some(Some(path)) = self.icon_paths.get(&key) else { return };
         let s = (size / 24.0) * self.scale;
         let ox = (b.x + (b.w - size) * 0.5) * self.scale;
         let oy = (b.y + (b.h - size) * 0.5) * self.scale;
@@ -475,9 +623,9 @@ impl Canvas {
         let mut paint = Paint::default();
         paint.set_color(color_of(c, self.alpha));
         paint.anti_alias = true;
-        let mask = self.mask_for_clip();
+        let mask = if self.clip.is_some() { self.clip_mask.as_ref() } else { None };
         if filled {
-            self.pm.fill_path(&path, &paint, FillRule::Winding, tf, mask.as_ref());
+            self.pm.fill_path(path, &paint, FillRule::Winding, tf, mask);
         } else {
             let stroke = Stroke {
                 width: 2.0,
@@ -485,7 +633,7 @@ impl Canvas {
                 line_join: LineJoin::Round,
                 ..Default::default()
             };
-            self.pm.stroke_path(&path, &paint, &stroke, tf, mask.as_ref());
+            self.pm.stroke_path(path, &paint, &stroke, tf, mask);
         }
     }
 
