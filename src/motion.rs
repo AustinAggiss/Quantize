@@ -51,6 +51,7 @@ impl Motion {
     }
 
     /// Seconds since the last frame.
+    #[allow(dead_code)]
     pub fn step(&self) -> f32 {
         self.dt
     }

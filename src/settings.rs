@@ -55,7 +55,8 @@ pub fn name_pattern(text: &str, on: [bool; 3]) -> String {
 
 /// The forms of the date in clip names: the text in the settings file and the example in the window.
 pub const DATES: [&str; 4] = ["2026-12-22", "22-12-2026", "12-22-2026", "20261222"];
-/// The corners for the popup.
+/// Legacy corner labels (kept for config backwards compatibility).
+#[allow(dead_code)]
 pub const CORNERS: [&str; 4] = ["Top right", "Top left", "Bottom right", "Bottom left"];
 
 /// A length that the user typed, in seconds: "45", "45 s", "1:30", "2 min" or "1.5 min".
@@ -222,7 +223,14 @@ pub struct Settings {
     pub record_mods: u32,
     /// Move the oldest clips to the trash when all clips need more than this, in GB. 0 = never.
     pub limit_gb: u32,
+    /// Where raw instant-replay and continuous-recording clips are saved.
     pub folder: PathBuf,
+    /// Where trimmed/edited cut clips are saved. Empty = same as `folder`.
+    pub cut_folder: PathBuf,
+    /// Where Discord-compressed clips are saved. Empty = `<folder>/Compressed`.
+    pub compressed_folder: PathBuf,
+    /// Last custom `(height, fps, quality)` settings made by the user, for toggling in Presets.
+    pub custom_preset: Option<(u32, u32, u32)>,
     pub desktop_audio: bool,
     pub mic: bool,
     /// The ids of the devices. Empty = the default one of PipeWire.
@@ -294,6 +302,9 @@ impl Default for Settings {
             record_mods: 2,
             limit_gb: 0,
             folder: videos().join("Quantize"),
+            cut_folder: PathBuf::new(),
+            compressed_folder: PathBuf::new(),
+            custom_preset: None,
             desktop_audio: true,
             mic: false,
             sound_device: String::new(),
@@ -440,6 +451,14 @@ impl Settings {
                 ("volume", Some(n)) => s.volume = n.min(100),
                 ("sort", Some(n)) => s.sort = n,
                 ("folder", _) if !v.is_empty() => s.folder = PathBuf::from(v),
+                ("cut_folder", _) => s.cut_folder = PathBuf::from(v),
+                ("compressed_folder", _) => s.compressed_folder = PathBuf::from(v),
+                ("custom_preset", _) => {
+                    let n: Vec<u32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                    if let [h, fps, q] = n[..] {
+                        s.custom_preset = Some((h, fps.clamp(10, 240), q.clamp(1, 100)));
+                    }
+                }
                 ("name", _) if !file_name(v).is_empty() => s.name = file_name(v),
                 ("column", _) => s.column = flag,
                 ("discord_mb", Some(n)) => s.discord_mb = n.clamp(5, 500),
@@ -499,8 +518,12 @@ impl Settings {
         if self.unread {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
+        let custom_line = match self.custom_preset {
+            Some((h, fps, q)) => format!("custom_preset={h},{fps},{q}\n"),
+            None => String::new(),
+        };
         let text = format!(
-            "clip_seconds={}\nfps={}\nheight={}\nquality={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ndesktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\nui_scale={}\nsidebar={}\nsidebar_wide={}\naudio_tracks={}\n{}{}",
+            "clip_seconds={}\nfps={}\nheight={}\nquality={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ncut_folder={}\ncompressed_folder={}\n{}desktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\nui_scale={}\nsidebar={}\nsidebar_wide={}\naudio_tracks={}\n{}{}",
             self.clip_seconds,
             self.fps,
             self.height,
@@ -512,6 +535,9 @@ impl Settings {
             self.record_mods,
             self.limit_gb,
             self.folder.display(),
+            self.cut_folder.display(),
+            self.compressed_folder.display(),
+            custom_line,
             self.desktop_audio as u32,
             self.mic as u32,
             self.mic_volume,
@@ -550,6 +576,36 @@ impl Settings {
         std::iter::once(first).chain(self.more.iter().copied()).collect()
     }
 
+    /// Effective folder for cut clips (`folder` when unset).
+    pub fn effective_cut_folder(&self) -> PathBuf {
+        if self.cut_folder.as_os_str().is_empty() {
+            self.folder.clone()
+        } else {
+            self.cut_folder.clone()
+        }
+    }
+
+    /// Effective folder for compressed Discord clips (`<folder>/Compressed` when unset).
+    pub fn effective_compressed_folder(&self) -> PathBuf {
+        if self.compressed_folder.as_os_str().is_empty() {
+            self.folder.join("Compressed")
+        } else {
+            self.compressed_folder.clone()
+        }
+    }
+
+    /// Whether current `(height, fps, quality)` matches one of the built-in `PRESETS`.
+    pub fn is_builtin_preset(&self) -> bool {
+        PRESETS.iter().any(|&(_, _, h, fps, q)| (self.height, self.fps, self.quality) == (h, fps, q))
+    }
+
+    /// Remember the current `(height, fps, quality)` as the user's Custom preset when it isn't a built-in preset.
+    pub fn remember_custom_preset(&mut self) {
+        if !self.is_builtin_preset() {
+            self.custom_preset = Some((self.height, self.fps, self.quality));
+        }
+    }
+
     /// Does the recorder need a new start for these settings?
     pub fn restarts(&self, new: &Settings) -> bool {
         let mut a = self.clone();
@@ -558,6 +614,7 @@ impl Settings {
         (a.updates, a.told, a.sort, a.column, a.log) = (new.updates, new.told.clone(), new.sort, new.column, new.log);
         (a.name, a.date, a.folders, a.corner) = (new.name.clone(), new.date, new.folders, new.corner);
         (a.discord, a.discord_mb, a.screen, a.games) = (new.discord, new.discord_mb, new.screen.clone(), new.games.clone());
+        (a.cut_folder, a.compressed_folder, a.custom_preset) = (new.cut_folder.clone(), new.compressed_folder.clone(), new.custom_preset);
         a.restore_token = new.restore_token.clone();
         (a.ui_scale, a.sidebar, a.sidebar_wide) = (new.ui_scale, new.sidebar, new.sidebar_wide);
         // The buffer depends only on the longest clip.
@@ -812,6 +869,39 @@ mod tests {
         assert_eq!(loaded.track_devices[1], "sink:streamdeck_voip");
         assert_eq!(loaded.track_devices[2], "sink:streamdeck_media");
         assert_eq!(loaded.track_devices[3], "mic:easyeffects_source");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn granular_folders_and_custom_preset_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("quantize-folders-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("quantize.ini");
+
+        let mut s = Settings::default();
+        assert_eq!(s.effective_cut_folder(), s.folder);
+        assert_eq!(s.effective_compressed_folder(), s.folder.join("Compressed"));
+        assert!(s.is_builtin_preset());
+
+        let base = s.clone();
+        s.cut_folder = PathBuf::from("/tmp/quantize-cuts");
+        s.compressed_folder = PathBuf::from("/tmp/quantize-compressed");
+        s.custom_preset = Some((1440, 144, 85));
+        assert!(!base.restarts(&s), "cut/compressed folders and custom_preset must not restart recorder");
+
+        s.height = 1440;
+        s.fps = 144;
+        s.quality = 85;
+        assert!(!s.is_builtin_preset());
+        s.remember_custom_preset();
+        assert_eq!(s.custom_preset, Some((1440, 144, 85)));
+
+        s.save_to(&p).unwrap();
+        let loaded = Settings::load_from(&p);
+        assert_eq!(loaded.effective_cut_folder(), PathBuf::from("/tmp/quantize-cuts"));
+        assert_eq!(loaded.effective_compressed_folder(), PathBuf::from("/tmp/quantize-compressed"));
+        assert_eq!(loaded.custom_preset, Some((1440, 144, 85)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

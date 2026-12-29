@@ -506,16 +506,179 @@ fn avcc_sets(stsd: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Encode stereo 48kHz float PCM into an AAC `Track`.
+fn make_aac_track(pcm_f32: &[f32], br: u32, name: String, part: Option<usize>, disabled: bool) -> io::Result<Track> {
+    use crate::audio::{Aac, FRAME, RATE};
+    use crate::mp4::mp4a;
+
+    let mut aac = Aac::with(br).map_err(|e| bad(&e))?;
+    let mut own = Vec::new();
+    let mut samples = Vec::new();
+    let mut buf16 = [0i16; FRAME as usize * 2];
+    let mut dts = 0u64;
+    for chunk in pcm_f32.chunks(FRAME as usize * 2) {
+        buf16.fill(0);
+        for (dst, &s) in buf16.iter_mut().zip(chunk.iter()) {
+            *dst = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        }
+        let _ = aac.encode(&buf16, &mut |enc| {
+            let at = own.len() as u64 | OWN;
+            own.extend_from_slice(enc);
+            samples.push(Sample { at, size: enc.len() as u32, dts, len: FRAME as u32, shift: 0, key: true, sets: false });
+            dts += FRAME as u64;
+        });
+    }
+    let mut hdlr = Vec::new();
+    bx(&mut hdlr, b"hdlr", |m| {
+        zeros(m, 8);
+        m.extend_from_slice(b"soun");
+        zeros(m, 12);
+        m.extend_from_slice(name.as_bytes());
+        m.push(0);
+    });
+    let mut head = Vec::new();
+    bx(&mut head, b"smhd", |m| zeros(m, 8));
+    let mut stsd = Vec::new();
+    bx(&mut stsd, b"stsd", |m| {
+        u32b(m, 0);
+        u32b(m, 1);
+        mp4a(m, br);
+    });
+    Ok(Track {
+        video: false,
+        part,
+        name,
+        disabled,
+        scale: RATE as u32,
+        size: (0, 0),
+        hdlr,
+        head,
+        stsd,
+        tkhd_matrix: MATRIX,
+        samples,
+        zero: 0,
+        own,
+        sets: vec![],
+    })
+}
+
+/// Build mixed + optional per-track AAC `Track`s for any FFmpeg-readable media file over `[a, b]`.
+fn decode_and_build_audio_tracks(src: &Path, a: f64, b: f64, how: &Sound) -> io::Result<Vec<Track>> {
+    use crate::audio::AAC_BITRATE;
+
+    let br = if how.bitrate > 0 { how.bitrate } else { AAC_BITRATE };
+    let ff_tracks = crate::media::probe_audio_tracks(src);
+    if ff_tracks.is_empty() {
+        return Ok(vec![]);
+    }
+    let n = ff_tracks.len().min(MAX_PARTS);
+    let mut decoded: Vec<Option<Vec<f32>>> = Vec::with_capacity(n);
+    for tr in ff_tracks.iter().take(n) {
+        decoded.push(crate::media::decode_audio_range(src, tr.audio_idx, a, b));
+    }
+    let max_len = decoded.iter().filter_map(|v| v.as_ref().map(|x| x.len())).max().unwrap_or(0);
+    if max_len == 0 {
+        return Ok(vec![]);
+    }
+
+    let mut mix_pcm = vec![0.0f32; max_len];
+    for (k, dec) in decoded.iter().enumerate() {
+        if let Some(ref v) = dec {
+            let g = how.parts[k];
+            if g > 0.001 {
+                for (dst, &s) in mix_pcm.iter_mut().zip(v.iter()) {
+                    *dst += s * g;
+                }
+            }
+        }
+    }
+    for s in &mut mix_pcm {
+        *s = louder(*s, how.gain);
+    }
+
+    let mut out_tracks = Vec::new();
+    if !how.only_mix && n >= 2 {
+        for (k, dec) in decoded.iter().enumerate() {
+            if let Some(ref v) = dec {
+                let g = how.parts[k] * how.gain;
+                let scaled: Vec<f32> = v.iter().map(|&s| louder(s, g)).collect();
+                let tr = make_aac_track(&scaled, br, ff_tracks[k].name.clone(), Some(k), true)?;
+                if !tr.samples.is_empty() {
+                    out_tracks.push(tr);
+                }
+            }
+        }
+    }
+    let mix_name = if n == 1 { ff_tracks[0].name.clone() } else { "Full Mix".to_string() };
+    let mix_tr = make_aac_track(&mix_pcm, br, mix_name, None, false)?;
+    if !mix_tr.samples.is_empty() {
+        out_tracks.push(mix_tr);
+    }
+    Ok(out_tracks)
+}
+
+/// Universal FFmpeg cut/export fallback for formats outside lossless MP4/MKV smart-cut
+/// (WebM, AVI, FLV, TS, M2TS, WMV, MPG, OGV, laced MKV, fragmented MP4, etc.).
+fn cut_via_ffmpeg(src: &Path, out: &Path, a: f64, b: f64, how: &Sound) -> io::Result<()> {
+    let (w, h, fps, dur, _) = crate::media::probe(src).ok_or_else(|| bad("cannot probe media file"))?;
+    let a = a.max(0.0);
+    let b = b.min(dur.max(0.1));
+    if b <= a + 0.05 {
+        return Err(bad("clip too short"));
+    }
+
+    let audio_tracks = decode_and_build_audio_tracks(src, a, b, how)?;
+    if how.no_video {
+        if audio_tracks.is_empty() {
+            return Err(bad("no audio tracks"));
+        }
+        let mut ftyp = Vec::new();
+        bx(&mut ftyp, b"ftyp", |m| {
+            m.extend_from_slice(b"isom");
+            u32b(m, 0x200);
+            m.extend_from_slice(b"isomiso2mp41");
+        });
+        let mut src_f = File::open(src)?;
+        return write_tracks(&mut src_f, out, &ftyp, &audio_tracks);
+    }
+
+    let even = |v: u32| (v & !1).max(2);
+    let (dw, dh) = (even(w), even(h));
+    let dfps = fps.round().clamp(10.0, 240.0) as u32;
+    let bytes = std::fs::metadata(src)?.len() as f64;
+    let target_bps = (bytes * 12.0 / dur.max(1.0))
+        .max(dw as f64 * dh as f64 * dfps as f64 * 0.14)
+        .clamp(2_000_000.0, 80_000_000.0) as u32;
+
+    let tmp_vid = out.with_extension(format!("ffvid-{}.mp4", std::process::id()));
+    if let Err(e) = crate::media::transcode_video(src, &tmp_vid, a, b, dw, dh, dfps, target_bps, false, &|_| {}) {
+        let _ = std::fs::remove_file(&tmp_vid);
+        return Err(bad(&e));
+    }
+
+    let mut vf = File::open(&tmp_vid)?;
+    let (ftyp, mut tracks) = index(&mut vf)?;
+    tracks.retain(|t| t.video);
+    tracks.extend(audio_tracks);
+    let res = write_tracks(&mut vf, out, &ftyp, &tracks);
+    let _ = std::fs::remove_file(&tmp_vid);
+    res
+}
+
 /// Lossless Smart-Cut: byte-for-byte H.264 stream copy + partial leading-GOP re-encode
 /// between `a` and the first keyframe (`clean_start`) + multi-track AAC audio remix + faststart `moov`.
+/// Automatically falls back to universal FFmpeg transcode for WebM, AVI, FLV, TS, laced MKV, etc.
 pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound) -> io::Result<()> {
     use crate::audio::{Aac, AAC_BITRATE, FRAME, RATE};
     use crate::mp4::mp4a;
 
     let mut f = File::open(src)?;
-    let (ftyp, mut tracks) = index(&mut f)?;
-    if tracks.is_empty() {
-        return Err(bad("no tracks"));
+    let (ftyp, mut tracks) = match index(&mut f) {
+        Ok(res) => res,
+        Err(_) => return cut_via_ffmpeg(src, out, a, b, how),
+    };
+    if tracks.is_empty() || (!how.no_video && !tracks.iter().any(|t| t.video)) {
+        return cut_via_ffmpeg(src, out, a, b, how);
     }
 
     let a = a.max(0.0);
@@ -530,10 +693,14 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound) -> io::Result<()
         return Err(bad("clip too short"));
     }
 
+    let has_quantize_parts = tracks.iter().filter(|t| !t.video && t.part.is_some()).count() >= 2;
+    let enabled_audio_count = tracks.iter().filter(|t| !t.video && t.part.is_none()).count();
+    let is_external_multi = !has_quantize_parts && enabled_audio_count >= 2;
+
     if how.no_video {
         tracks.retain(|t| !t.video);
     }
-    if how.only_mix {
+    if how.only_mix && has_quantize_parts {
         tracks.retain(|t| t.video || t.part.is_none());
     }
 
@@ -614,9 +781,13 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound) -> io::Result<()
     }
 
     // 2. Trim or remix audio tracks
-    let has_parts = tracks.iter().filter(|t| !t.video && t.part.is_some()).count() >= 2;
-    let remix = how.changed() || tracks.iter().any(|t| t.foreign());
-    if remix {
+    let remix = how.changed() || tracks.iter().any(|t| t.foreign()) || (is_external_multi && how.only_mix);
+    if remix && !has_quantize_parts {
+        // Pre-existing single- or multi-track file (OBS/ShadowPlay MP4/MKV, etc.):
+        // decode all audio streams via FFmpeg, apply per-track `how.parts[k]` + `how.gain`, and emit clean AAC tracks.
+        tracks.retain(|t| t.video);
+        tracks.extend(decode_and_build_audio_tracks(src, a, b, how)?);
+    } else if remix {
         let br = if how.bitrate > 0 { how.bitrate } else { AAC_BITRATE };
         let mut aidx_map: [Option<i32>; MAX_PARTS + 1] = [None; MAX_PARTS + 1];
         let mut ai = 0i32;
@@ -632,14 +803,14 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound) -> io::Result<()
         }
         // Decode tracks for [a, b]
         let mut decoded_parts: [Option<Vec<f32>>; MAX_PARTS] = std::array::from_fn(|_| None);
-        if has_parts {
+        if has_quantize_parts {
             for p in 0..MAX_PARTS {
                 if let Some(idx) = aidx_map[p + 1] {
                     decoded_parts[p] = crate::media::decode_audio_range(src, idx, a, b);
                 }
             }
         }
-        let mix_pcm = if has_parts {
+        let mix_pcm = if has_quantize_parts {
             let max_len = decoded_parts.iter().filter_map(|v| v.as_ref().map(|x| x.len())).max().unwrap_or(0);
             let mut m = vec![0.0f32; max_len];
             for p in 0..MAX_PARTS {
@@ -1106,6 +1277,142 @@ mod tests {
         assert!(pl.frame_view_for_test(&mut view));
         assert_eq!((view.w, view.h), (w, h), "expected full native resolution frame");
         drop(pl);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preexisting_formats_and_multitrack_preview_and_cut() {
+        let dir = std::env::temp_dir().join(format!("quantize-formats-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mkv = dir.join("obs_capture.mkv");
+        let webm = dir.join("browser_clip.webm");
+        let avi = dir.join("legacy_clip.avi");
+        let obs_mp4 = dir.join("obs_multitrack.mp4");
+
+        // 1. OBS-style MKV with 2 named audio tracks (AAC + Opus)
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=2",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+                "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=2",
+                "-map", "0:v", "-map", "1:a", "-map", "2:a",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a:0", "aac", "-metadata:s:a:0", "title=Game Audio",
+                "-c:a:1", "libopus", "-metadata:s:a:1", "title=Discord Voice",
+            ])
+            .arg(&mkv)
+            .status()
+            .unwrap();
+        assert!(st.success(), "ffmpeg failed to generate multi-track MKV");
+
+        // 2. WebM (VP9 or VP8 + Opus)
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=2",
+                "-f", "lavfi", "-i", "sine=frequency=520:sample_rate=48000:duration=2",
+                "-c:v", "libvpx", "-b:v", "400k",
+                "-c:a", "libopus",
+            ])
+            .arg(&webm)
+            .status()
+            .unwrap();
+        assert!(st.success(), "ffmpeg failed to generate WebM");
+
+        // 3. AVI (MPEG4 + MP3)
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=2",
+                "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:duration=2",
+                "-c:v", "mpeg4", "-c:a", "libmp3lame",
+            ])
+            .arg(&avi)
+            .status()
+            .unwrap();
+        assert!(st.success(), "ffmpeg failed to generate AVI");
+
+        // 4. Pre-existing OBS/ShadowPlay MP4 with 2 enabled audio tracks (neither disabled)
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=2",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+                "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=2",
+                "-map", "0:v", "-map", "1:a", "-map", "2:a",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac",
+                "-metadata:s:a:0", "title=Desktop",
+                "-metadata:s:a:1", "title=Mic",
+            ])
+            .arg(&obs_mp4)
+            .status()
+            .unwrap();
+        assert!(st.success(), "ffmpeg failed to generate OBS MP4");
+
+        // Verify library scan discovers all 4 formats
+        let scanned = crate::media::scan(&dir);
+        assert_eq!(scanned.len(), 4, "expected all 4 formats scanned, got {}", scanned.len());
+
+        // Verify Player detects all tracks on MKV & remembers gain across toggle_part_mute
+        let mut pl = crate::media::Player::open(&mkv, 0.0).expect("Player::open MKV failed");
+        assert_eq!(pl.track_count, 2);
+        assert!(pl.parts_present[0] && pl.parts_present[1] && !pl.parts_present[2]);
+        assert_eq!(pl.part_names[0], "Game Audio");
+        assert_eq!(pl.part_names[1], "Discord Voice");
+        pl.part_gains[1] = 0.65;
+        pl.toggle_part_mute(1);
+        assert!(pl.part_gains[1] <= 0.01);
+        pl.toggle_part_mute(1);
+        assert!((pl.part_gains[1] - 0.65).abs() < 0.01, "unmute must restore previous track volume");
+        drop(pl);
+
+        // Verify Player opens WebM, AVI, and OBS multi-track MP4
+        let pl_webm = crate::media::Player::open(&webm, 0.0).expect("Player::open WebM failed");
+        assert_eq!(pl_webm.track_count, 1);
+        drop(pl_webm);
+        let pl_avi = crate::media::Player::open(&avi, 0.0).expect("Player::open AVI failed");
+        assert_eq!(pl_avi.track_count, 1);
+        drop(pl_avi);
+        let pl_obs = crate::media::Player::open(&obs_mp4, 0.0).expect("Player::open OBS MP4 failed");
+        assert_eq!(pl_obs.track_count, 2);
+        assert_eq!(pl_obs.part_names[0], "Desktop");
+        assert_eq!(pl_obs.part_names[1], "Mic");
+        drop(pl_obs);
+
+        // Verify cutting & audio track remixing works on MKV, WebM, AVI, and OBS MP4
+        let remix = Sound { gain: 1.0, parts: [1.0, 0.25, 1.0, 1.0, 1.0, 1.0], ..Sound::SAME };
+        for (name, src) in [("mkv", &mkv), ("webm", &webm), ("avi", &avi), ("obs_mp4", &obs_mp4)] {
+            let out = dir.join(format!("out_{name}.mp4"));
+            cut(src, &out, 0.2, 1.6, &remix).unwrap_or_else(|e| panic!("cut failed for {name}: {e}"));
+            let (w, h, _, dur, at) = crate::media::probe(&out).unwrap_or_else(|| panic!("probe failed for {name}"));
+            assert_eq!((w, h), (320, 180), "{name}");
+            assert!(dur > 0.9 && dur < 2.0, "{name} dur={dur}");
+            assert!(at >= 1, "{name} lost audio tracks");
+            let dec = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-xerror", "-i"])
+                .arg(&out)
+                .args(["-f", "null", "-"])
+                .status()
+                .unwrap();
+            assert!(dec.success(), "ffmpeg decode check failed for cut {name}");
+        }
+
+        // Verify share::small_to compresses WebM into a dedicated Compressed folder with progress
+        let comp_dir = dir.join("Compressed");
+        let saw_progress = std::sync::atomic::AtomicU32::new(0);
+        let (comp_out, _) = crate::share::small_to(&webm, Some(&comp_dir), 0.0, 10.0, &Sound::SAME, 10, &|f| {
+            if f > 0.0 {
+                saw_progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }).expect("small_to WebM failed");
+        assert!(comp_out.starts_with(&comp_dir));
+        assert!(comp_out.exists());
+        assert!(saw_progress.load(std::sync::atomic::Ordering::Relaxed) >= 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

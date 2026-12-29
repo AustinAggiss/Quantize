@@ -11,10 +11,10 @@
 #include "tray_logo.h"
 
 /*
- * Native KDE Plasma 6 D-Bus integration via libsystemd sd-bus:
+ * Native KDE Plasma 6 / FreeDesktop D-Bus integration via libsystemd sd-bus:
  *  1. org.kde.StatusNotifierItem + com.canonical.dbusmenu (tray icon, dynamic state pixmaps, tooltip, menu)
  *  2. org.freedesktop.portal.GlobalShortcuts (Wayland global hotkeys on KWin)
- *  3. org.freedesktop.Notifications (toast fallback when layer-shell is unavailable)
+ *  3. org.freedesktop.Notifications (OS-native desktop notifications with desktop-entry & image-data)
  */
 
 typedef void (*OcTrayCmdCb)(int cmd, void *userdata);
@@ -57,7 +57,7 @@ typedef struct {
     void *userdata;
 } OcKdeDbus;
 
-/* Composite the 32x32 Quantize clapperboard logo into ARGB32 with a status badge:
+/* Composite the 32x32 Quantize Lucide clapperboard icon into ARGB32 with a status badge:
  * mode: 0=on (full color + green dot), 1=off (dimmed), 2=paused (dimmed + amber dot), 3=recording/saved (bright red dot)
  */
 static void render_tray_icon(uint8_t *out, int mode) {
@@ -562,8 +562,15 @@ void oc_kde_stop(OcKdeDbus *k) {
     free(k);
 }
 
-/* Fallback notification via org.freedesktop.Notifications */
-int oc_kde_notify(const char *summary, const char *body, int urgent) {
+/* OS-native notification via org.freedesktop.Notifications (supports optional RGBA thumbnail or app icon). */
+int oc_kde_notify_ex(
+    const char *summary,
+    const char *body,
+    int urgent,
+    const uint8_t *rgba,
+    int img_w,
+    int img_h
+) {
     sd_bus *bus = NULL;
     if (sd_bus_open_user(&bus) < 0) return -1;
     sd_bus_message *msg = NULL, *rep = NULL;
@@ -576,8 +583,29 @@ int oc_kde_notify(const char *summary, const char *body, int urgent) {
         sd_bus_message_open_container(msg, 'a', "s");
         sd_bus_message_close_container(msg);
         sd_bus_message_open_container(msg, 'a', "{sv}");
+        sd_bus_message_append(msg, "{sv}", "desktop-entry", "s", "quantize");
+        sd_bus_message_append(msg, "{sv}", "category", "s", urgent ? "device.error" : "transfer.complete");
         sd_bus_message_append(msg, "{sv}", "urgency", "y", (uint8_t)(urgent ? 2 : 1));
         sd_bus_message_append(msg, "{sv}", "transient", "b", 1);
+
+        const uint8_t *px = (rgba && img_w > 0 && img_h > 0) ? rgba : QUANTIZE_TRAY_RGBA;
+        int pw = (rgba && img_w > 0 && img_h > 0) ? img_w : 32;
+        int ph = (rgba && img_w > 0 && img_h > 0) ? img_h : 32;
+        int stride = pw * 4;
+        size_t len = (size_t)stride * (size_t)ph;
+
+        sd_bus_message_open_container(msg, 'e', "sv");
+        sd_bus_message_append(msg, "s", "image-data");
+        sd_bus_message_open_container(msg, 'v', "(iiibiiay)");
+        sd_bus_message_open_container(msg, 'r', "iiibiiay");
+        sd_bus_message_append(msg, "iiibii",
+            (int32_t)pw, (int32_t)ph, (int32_t)stride,
+            1 /* has_alpha */, (int32_t)8 /* bits_per_sample */, (int32_t)4 /* channels */);
+        sd_bus_message_append_array(msg, 'y', px, len);
+        sd_bus_message_close_container(msg);
+        sd_bus_message_close_container(msg);
+        sd_bus_message_close_container(msg);
+
         sd_bus_message_close_container(msg);
         sd_bus_message_append(msg, "i", (int32_t)4000);
         r = sd_bus_call(bus, msg, 2000000, NULL, &rep);
@@ -586,4 +614,8 @@ int oc_kde_notify(const char *summary, const char *body, int urgent) {
     }
     sd_bus_unref(bus);
     return r >= 0 ? 0 : -1;
+}
+
+int oc_kde_notify(const char *summary, const char *body, int urgent) {
+    return oc_kde_notify_ex(summary, body, urgent, NULL, 0, 0);
 }

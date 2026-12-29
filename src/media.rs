@@ -46,10 +46,38 @@ pub struct OcGlOpaque {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+struct OcAudioTrackInfo {
+    audio_idx: c_int,
+    channels: c_int,
+    is_default: c_int,
+    name: [c_char; 128],
+    codec: [c_char; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioTrackInfo {
+    pub audio_idx: i32,
+    pub name: String,
+    pub channels: u32,
+    pub is_default: bool,
+    pub codec: String,
+}
+
+pub const VIDEO_EXTS: &[&str] = &[
+    "mp4", "mkv", "mov", "webm", "avi", "flv", "ts", "m2ts", "m4v", "wmv", "mpg", "mpeg", "ogv",
+];
+
+pub fn is_video_ext(path: &Path) -> bool {
+    let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+    VIDEO_EXTS.contains(&ext.as_str())
+}
+
 type OcProgressCb = extern "C" fn(frac: f32, userdata: *mut c_void);
 
 extern "C" {
     fn oc_media_probe(path: *const c_char, w: *mut u32, h: *mut u32, fps: *mut f64, dur: *mut f64, atracks: *mut u32) -> c_int;
+    fn oc_media_probe_tracks(path: *const c_char, out: *mut OcAudioTrackInfo, max_tracks: c_int) -> c_int;
     fn oc_media_thumb(path: *const c_char, target_w: u32, seek_sec: f64, out_rgba: *mut *mut u8, out_w: *mut u32, out_h: *mut u32, out_dur: *mut f64) -> c_int;
     fn oc_media_strip(path: *const c_char, target_w: u32, n: u32, out_rgbas: *mut *mut u8, out_w: *mut u32, out_h: *mut u32) -> c_int;
     fn oc_media_free(p: *mut c_void);
@@ -110,6 +138,12 @@ extern "C" {
     pub fn oc_gl_destroy(g: *mut OcGlOpaque);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipKind {
+    Raw,
+    Cut,
+}
+
 #[derive(Clone)]
 pub struct Clip {
     pub path: PathBuf,
@@ -117,6 +151,7 @@ pub struct Clip {
     pub bytes: u64,
     pub len: Option<f64>,
     pub game: Option<String>,
+    pub kind: ClipKind,
 }
 
 impl Clip {
@@ -125,30 +160,158 @@ impl Clip {
     }
 }
 
+fn is_cut_filename(path: &Path) -> bool {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    stem.contains(" (cut)") || stem.contains(" (cut ")
+}
+
+fn canon_or_self(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
 /// All clips in the folder and its direct subfolders. The newest is first.
 pub fn scan(folder: &Path) -> Vec<Clip> {
-    fn add(dir: &Path, deep: bool, out: &mut Vec<Clip>) {
+    scan_excluding(folder, None, None)
+}
+
+/// Scan clips in `folder` (and direct subfolders), skipping `skip_dir` if provided.
+pub fn scan_excluding(folder: &Path, skip_dir: Option<&Path>, forced_kind: Option<ClipKind>) -> Vec<Clip> {
+    let skip_canon = skip_dir.map(canon_or_self);
+    fn add(dir: &Path, deep: bool, skip: Option<&Path>, forced_kind: Option<ClipKind>, out: &mut Vec<Clip>) {
+        if let Some(sk) = skip {
+            if canon_or_self(dir) == sk {
+                return;
+            }
+        }
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         for e in rd.flatten() {
             let Ok(m) = e.metadata() else { continue };
             let path = e.path();
             if m.is_dir() {
                 if deep {
-                    add(&path, false, out);
+                    add(&path, false, skip, forced_kind, out);
                 }
                 continue;
             }
-            let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if matches!(ext.as_str(), "mp4" | "mkv" | "mov") {
+            if is_video_ext(&path) {
                 let time = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                out.push(Clip { path, time, bytes: m.len(), len: None, game: None });
+                let kind = forced_kind.unwrap_or_else(|| if is_cut_filename(&path) { ClipKind::Cut } else { ClipKind::Raw });
+                out.push(Clip { path, time, bytes: m.len(), len: None, game: None, kind });
             }
         }
     }
     let mut out = vec![];
-    add(folder, true, &mut out);
+    add(folder, true, skip_canon.as_deref(), forced_kind, &mut out);
     out.sort_by(|a, b| b.time.cmp(&a.time));
     out
+}
+
+/// Scan both raw and cut folders (skipping the compressed output folder when nested inside raw/cut),
+/// deduplicating by canonical path and tagging each clip as Raw or Cut.
+pub fn scan_library(raw_folder: &Path, cut_folder: &Path, compressed_folder: &Path) -> Vec<Clip> {
+    let raw_c = canon_or_self(raw_folder);
+    let cut_c = canon_or_self(cut_folder);
+    let comp_c = canon_or_self(compressed_folder);
+    let skip_for_raw = (comp_c != raw_c).then_some(compressed_folder);
+    let skip_for_cut = (comp_c != cut_c).then_some(compressed_folder);
+
+    if raw_c == cut_c {
+        return scan_excluding(raw_folder, skip_for_raw, None);
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for c in scan_excluding(raw_folder, skip_for_raw, Some(ClipKind::Raw)) {
+        if seen.insert(canon_or_self(&c.path)) {
+            out.push(c);
+        }
+    }
+    for c in scan_excluding(cut_folder, skip_for_cut, Some(ClipKind::Cut)) {
+        if seen.insert(canon_or_self(&c.path)) {
+            out.push(c);
+        }
+    }
+    out.sort_by(|a, b| b.time.cmp(&a.time));
+    out
+}
+
+/// Fast metadata-only fingerprint of all video files in the raw & cut library folders.
+/// Never opens video files; used by the background watcher to detect new/changed/removed clips cheaply.
+pub fn library_fingerprint(raw_folder: &Path, cut_folder: &Path, compressed_folder: &Path) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let clips = scan_library(raw_folder, cut_folder, compressed_folder);
+    let mut items: Vec<(&Path, u64, u64, u32)> = clips
+        .iter()
+        .map(|c| {
+            let d = c.time.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+            (c.path.as_path(), c.bytes, d.as_secs(), d.subsec_nanos())
+        })
+        .collect();
+    items.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut h = DefaultHasher::new();
+    items.len().hash(&mut h);
+    for (p, b, s, ns) in items {
+        p.hash(&mut h);
+        b.hash(&mut h);
+        s.hash(&mut h);
+        ns.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Add Linux `inotify` watches on `raw`, `cut`, and their direct subdirectories (skipping `compressed`).
+/// Returns the inotify fd (or -1 on error) and the watched directories.
+pub fn open_library_inotify(raw_folder: &Path, cut_folder: &Path, compressed_folder: &Path) -> i32 {
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return -1;
+    }
+    let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_MOVED_FROM | libc::IN_DELETE | libc::IN_CREATE;
+    let comp_c = canon_or_self(compressed_folder);
+    let mut watched = std::collections::HashSet::new();
+    let mut add_dir = |dir: &Path| {
+        let c = canon_or_self(dir);
+        if !watched.insert(c) {
+            return;
+        }
+        if let Ok(cs) = CString::new(dir.as_os_str().as_bytes()) {
+            unsafe {
+                libc::inotify_add_watch(fd, cs.as_ptr(), mask);
+            }
+        }
+    };
+    for root in [raw_folder, cut_folder] {
+        if root.is_dir() {
+            add_dir(root);
+            if let Ok(rd) = std::fs::read_dir(root) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() && canon_or_self(&p) != comp_c {
+                        add_dir(&p);
+                    }
+                }
+            }
+        }
+    }
+    fd
+}
+
+/// Drain pending inotify events. Returns true if at least one filesystem event arrived.
+pub fn drain_inotify(fd: i32) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    let mut got = false;
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        if n > 0 {
+            got = true;
+        } else {
+            break;
+        }
+    }
+    got
 }
 
 pub fn free_space(folder: &Path) -> Option<u64> {
@@ -173,6 +336,26 @@ pub fn probe(path: &Path) -> Option<(u32, u32, f64, f64, u32)> {
     } else {
         None
     }
+}
+
+/// Probe all audio tracks in any FFmpeg-supported video container.
+pub fn probe_audio_tracks(path: &Path) -> Vec<AudioTrackInfo> {
+    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else { return vec![] };
+    let mut raw: [OcAudioTrackInfo; 8] = unsafe { std::mem::zeroed() };
+    let n = unsafe { oc_media_probe_tracks(c.as_ptr(), raw.as_mut_ptr(), raw.len() as c_int) };
+    let mut out = Vec::with_capacity(n.max(0) as usize);
+    for info in raw.iter().take(n.max(0) as usize) {
+        let name = unsafe { std::ffi::CStr::from_ptr(info.name.as_ptr()).to_string_lossy().into_owned() };
+        let codec = unsafe { std::ffi::CStr::from_ptr(info.codec.as_ptr()).to_string_lossy().into_owned() };
+        out.push(AudioTrackInfo {
+            audio_idx: info.audio_idx,
+            name,
+            channels: info.channels.max(1) as u32,
+            is_default: info.is_default != 0,
+            codec,
+        });
+    }
+    out
 }
 
 pub fn seconds(path: &Path) -> Option<f64> {
@@ -232,8 +415,10 @@ pub fn strip(path: &Path, target_w: u32, count: usize) -> Vec<Option<Img>> {
 
 pub fn waveform(path: &Path, bins: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; bins];
+    let is_quantize = crate::cut::is_ours(path);
+    let idx = if is_quantize { -1 } else { 0 };
     if let Ok(c) = CString::new(path.as_os_str().as_bytes()) {
-        unsafe { oc_media_waveform(c.as_ptr(), -1, out.as_mut_ptr(), bins as u32) };
+        unsafe { oc_media_waveform(c.as_ptr(), idx, out.as_mut_ptr(), bins as u32) };
     }
     out
 }
@@ -312,15 +497,88 @@ pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> bool {
     try_tool("xclip", &["-selection", "clipboard", "-t", "text/uri-list"])
 }
 
+/// Outcome of waiting for one clipboard paste (for 1-by-1 Discord sequential sending).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteWait {
+    /// A target app (like Discord) read the clipboard after the user switched to it.
+    Pasted,
+    /// Clipboard was read immediately (<250 ms, e.g. by a clipboard manager like Klipper),
+    /// or paste-once isn't supported; fall back to manual "Copy next" button.
+    ImmediateManager,
+    /// Wait was cancelled or clipboard tool unavailable.
+    Cancelled,
+}
+
+/// Put a single file URI on the clipboard and wait until it is pasted once (or cancelled).
+/// Uses `wl-copy --foreground --paste-once` on Wayland or `xclip -quiet -l 1` on X11/XWayland.
+pub fn copy_file_wait_paste(path: &Path, cancel: &AtomicBool) -> PasteWait {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let uri = format!("file://{}\r\n", pct_encode(&abs.to_string_lossy()));
+
+    let use_wl = std::env::var("WAYLAND_DISPLAY").map_or(false, |v| !v.is_empty());
+    let spawn_tool = |cmd: &str, args: &[&str]| -> Option<std::process::Child> {
+        let mut child = Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(uri.as_bytes());
+        }
+        Some(child)
+    };
+
+    let mut child = if use_wl {
+        spawn_tool("wl-copy", &["--foreground", "--paste-once", "--type", "text/uri-list"])
+            .or_else(|| spawn_tool("xclip", &["-selection", "clipboard", "-t", "text/uri-list", "-quiet", "-l", "1"]))
+    } else {
+        spawn_tool("xclip", &["-selection", "clipboard", "-t", "text/uri-list", "-quiet", "-l", "1"])
+    };
+
+    let Some(mut child) = child.take() else {
+        return PasteWait::Cancelled;
+    };
+    let started = Instant::now();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return PasteWait::Cancelled;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                if !st.success() {
+                    return PasteWait::Cancelled;
+                }
+                if started.elapsed() < std::time::Duration::from_millis(250) {
+                    // Clipboard manager (like Klipper) immediately read the entry; re-copy persistently
+                    let _ = copy_files_to_clipboard(&[path.to_path_buf()]);
+                    return PasteWait::ImmediateManager;
+                }
+                return PasteWait::Pasted;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => return PasteWait::Cancelled,
+        }
+    }
+}
+
 /// Native KDE/Linux folder picker (`kdialog` -> `zenity`).
 pub fn pick_folder(initial: &Path) -> Option<PathBuf> {
+    pick_folder_titled(initial, "Quantize — Choose save folder")
+}
+
+pub fn pick_folder_titled(initial: &Path, title: &str) -> Option<PathBuf> {
     let init = initial.to_string_lossy().into_owned();
+    let ztitle = format!("--title={title}");
     let out = Command::new("kdialog")
-        .args(["--getexistingdirectory", &init, "--title", "Quantize — Choose save folder"])
+        .args(["--getexistingdirectory", &init, "--title", title])
         .output()
         .or_else(|_| {
             Command::new("zenity")
-                .args(["--file-selection", "--directory", "--title=Quantize — Choose save folder"])
+                .args(["--file-selection", "--directory", &ztitle])
                 .output()
         })
         .ok()?;
@@ -435,7 +693,10 @@ pub struct Player {
     pub gain: f32,
     pub parts_present: [bool; crate::audio::MAX_PARTS],
     pub part_gains: [f32; crate::audio::MAX_PARTS],
+    pub saved_part_gains: [f32; crate::audio::MAX_PARTS],
     pub part_names: [String; crate::audio::MAX_PARTS],
+    pub part_codecs: [String; crate::audio::MAX_PARTS],
+    pub track_count: usize,
     pub loop_a: f64,
     pub loop_b: f64,
     pub frame: Option<Img>,
@@ -462,16 +723,19 @@ impl Player {
         let audio_ready = Arc::new(AtomicBool::new(false));
         let mut parts_present = [false; crate::audio::MAX_PARTS];
         let mut part_names: [String; crate::audio::MAX_PARTS] = [
-            "Game".into(),
-            "Voice".into(),
-            "Microphone".into(),
+            "Track 1".into(),
+            "Track 2".into(),
+            "Track 3".into(),
             "Track 4".into(),
             "Track 5".into(),
             "Track 6".into(),
         ];
+        let mut part_codecs: [String; crate::audio::MAX_PARTS] = Default::default();
 
-        // Inspect MP4 tracks to detect Quantize's separate audio tracks (Auto or Custom 1..=6)
+        // 1. Check if this is a Quantize multi-track MP4 (which has disabled alternate tracks + 1 enabled Full Mix).
         let mut track_indices: [Option<i32>; crate::audio::MAX_PARTS + 1] = [None; crate::audio::MAX_PARTS + 1];
+        let ff_tracks = probe_audio_tracks(path);
+        let mut quantize_parts = 0usize;
         if let Ok(mut f) = std::fs::File::open(path) {
             if let Ok((_, tracks)) = crate::cut::index(&mut f) {
                 let mut aidx = 0i32;
@@ -481,8 +745,12 @@ impl Player {
                             Some(p) if p < crate::audio::MAX_PARTS => {
                                 track_indices[p + 1] = Some(aidx);
                                 parts_present[p] = true;
+                                quantize_parts += 1;
                                 if !t.name.is_empty() {
                                     part_names[p] = t.name.clone();
+                                }
+                                if let Some(ft) = ff_tracks.iter().find(|x| x.audio_idx == aidx) {
+                                    part_codecs[p] = ft.codec.clone();
                                 }
                             }
                             None => track_indices[0] = Some(aidx),
@@ -493,7 +761,21 @@ impl Player {
                 }
             }
         }
-        let has_parts = parts_present.iter().filter(|&&b| b).count() >= 2;
+
+        // 2. For all other clips (single-track MP4, OBS/ShadowPlay multi-track MP4/MKV, WebM, MOV, AVI, FLV, TS, etc.),
+        // expose EVERY FFmpeg-detected audio stream independently so the user can toggle and adjust every track.
+        if quantize_parts < 2 {
+            parts_present = [false; crate::audio::MAX_PARTS];
+            track_indices = [None; crate::audio::MAX_PARTS + 1];
+            for (k, tr) in ff_tracks.iter().take(crate::audio::MAX_PARTS).enumerate() {
+                track_indices[k + 1] = Some(tr.audio_idx);
+                parts_present[k] = true;
+                part_names[k] = tr.name.clone();
+                part_codecs[k] = tr.codec.clone();
+            }
+        }
+        let track_count = parts_present.iter().filter(|&&b| b).count();
+        let has_parts = track_count >= 1;
 
         // Load audio tracks asynchronously into PipeWire playback buffer so opening a clip is instant!
         if !audio.is_null() {
@@ -514,9 +796,8 @@ impl Player {
                                 }
                             }
                         }
-                    } else {
+                    } else if let Some(aidx) = track_indices[0] {
                         let (mut ptr, mut frames) = (std::ptr::null_mut(), 0usize);
-                        let aidx = track_indices[0].unwrap_or(-1);
                         if unsafe { oc_media_decode_audio(c.as_ptr(), aidx, 0.0, 0.0, &mut ptr, &mut frames) } == 0 {
                             unsafe { oc_audio_out_set_track(o, 0, ptr, frames, 0) };
                             if frames > 0 { loaded_any = true; }
@@ -543,7 +824,10 @@ impl Player {
             gain: 1.0,
             parts_present,
             part_gains: [1.0; crate::audio::MAX_PARTS],
+            saved_part_gains: [1.0; crate::audio::MAX_PARTS],
             part_names,
+            part_codecs,
+            track_count,
             loop_a: 0.0,
             loop_b: dur,
             frame: None,
@@ -555,6 +839,20 @@ impl Player {
         };
         pl.sync_audio(Some(0.0));
         Some(pl)
+    }
+
+    /// Toggle mute on track `i`, remembering its previous non-zero volume when unmuting.
+    pub fn toggle_part_mute(&mut self, i: usize) {
+        if i >= crate::audio::MAX_PARTS {
+            return;
+        }
+        if self.part_gains[i] > 0.01 {
+            self.saved_part_gains[i] = self.part_gains[i];
+            self.part_gains[i] = 0.0;
+        } else {
+            self.part_gains[i] = if self.saved_part_gains[i] > 0.01 { self.saved_part_gains[i] } else { 1.0 };
+        }
+        self.sync_audio(None);
     }
 
     pub fn sync_audio(&self, seek: Option<f64>) {

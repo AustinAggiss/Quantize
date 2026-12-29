@@ -80,6 +80,14 @@ extern "C" {
     );
     fn oc_kde_stop(k: *mut OcKdeDbusOpaque);
     pub fn oc_kde_notify(summary: *const c_char, body: *const c_char, urgent: c_int) -> c_int;
+    pub fn oc_kde_notify_ex(
+        summary: *const c_char,
+        body: *const c_char,
+        urgent: c_int,
+        rgba: *const u8,
+        img_w: c_int,
+        img_h: c_int,
+    ) -> c_int;
 }
 
 pub fn exe() -> std::io::Result<PathBuf> {
@@ -123,13 +131,13 @@ pub fn ipc_send(cmd: &str) -> std::io::Result<String> {
     Ok(resp.trim().to_string())
 }
 
-/// Query daemon status: `(state, filled_ms, size_kb, film_ms, keys_bad, record_bad)`
+/// Query daemon status: `(state, filled_ms, size_kb, film_ms, keys_bad, record_bad, save_seq)`
 /// `state`: 0 = not running, 1 = starting, 2 = recording, 3 = error, 4 = paused.
-pub fn ipc_status() -> (isize, u32, u32, u32, u32, bool) {
-    let Ok(r) = ipc_send("STATUS") else { return (0, 0, 0, 0, 0, false) };
+pub fn ipc_status() -> (isize, u32, u32, u32, u32, bool, u32) {
+    let Ok(r) = ipc_send("STATUS") else { return (0, 0, 0, 0, 0, false, 0) };
     let parts: Vec<&str> = r.split('|').collect();
     let g = |i: usize| parts.get(i).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-    (g(0) as isize, g(1), g(2), g(3), g(4), g(5) != 0)
+    (g(0) as isize, g(1), g(2), g(3), g(4), g(5) != 0, g(6))
 }
 
 /// Query live technical stats formatted as key=value lines for the Values page.
@@ -350,6 +358,7 @@ struct Daemon {
     mouse_quit: Option<Arc<AtomicBool>>,
     kde: *mut OcKdeDbusOpaque,
     tx: Sender<DaemonEvent>,
+    save_seq: u32,
 }
 
 impl Daemon {
@@ -476,10 +485,10 @@ impl Daemon {
         let filming = self.filming();
         let flash = self.flash_until.map_or(false, |t| Instant::now() < t);
         let status_label = match state {
-            2 if filming => format!("Recording ({})", crate::ui::clock((self.shared.film_ms.load(Ordering::Relaxed) / 1000) as f64)),
-            2 => format!("Replay is on — {}", self.settings.keys_text()),
-            4 => "Paused — Nothing is recorded".into(),
-            3 => "No picture — Retrying".into(),
+            2 if filming => format!("Recording · {}", crate::ui::clock((self.shared.film_ms.load(Ordering::Relaxed) / 1000) as f64)),
+            2 => format!("Replay on · {}", self.settings.keys_text()),
+            4 => "Replay paused".into(),
+            3 => "No signal · Retrying".into(),
             _ => "Starting...".into(),
         };
         let save_label = format!("Save clip ({})", self.settings.hotkey_name());
@@ -671,6 +680,7 @@ pub fn run(again: bool, paused: bool) {
         mouse_quit: None,
         kde,
         tx: tx.clone(),
+        save_seq: 0,
     };
     d.watch.set_own(&d.settings.games);
     d.bind_shortcuts();
@@ -722,6 +732,7 @@ pub fn run(again: bool, paused: bool) {
                 DaemonEvent::Reload => d.reload_settings(),
                 DaemonEvent::Saved(path) => {
                     if let Some(p) = path {
+                        d.save_seq = d.save_seq.wrapping_add(1);
                         d.flash_until = Some(Instant::now() + Duration::from_secs(2));
                         popup("saved", Some(&p.to_string_lossy()), &d.settings.screen);
                         if d.settings.limit_gb > 0 {
@@ -744,10 +755,12 @@ pub fn run(again: bool, paused: bool) {
                             }
                         }
                         film::SAVED => {
+                            d.save_seq = d.save_seq.wrapping_add(1);
                             let p = film::done(film::SAVED);
                             popup("filmed", p.as_ref().map(|x| x.to_str().unwrap_or("")), &screen);
                         }
                         film::FULL => {
+                            d.save_seq = d.save_seq.wrapping_add(1);
                             let p = film::done(film::FULL);
                             popup("filmfull", p.as_ref().map(|x| x.to_str().unwrap_or("")), &screen);
                         }
@@ -765,11 +778,12 @@ pub fn run(again: bool, paused: bool) {
                 DaemonEvent::Query(cmd, reply) => {
                     let ans = if cmd == "STATUS" {
                         format!(
-                            "{}|{}|{}|{}|0|0",
+                            "{}|{}|{}|{}|0|0|{}",
                             d.state_code(),
                             d.shared.filled.load(Ordering::Relaxed),
                             d.shared.size.load(Ordering::Relaxed),
                             d.shared.film_ms.load(Ordering::Relaxed),
+                            d.save_seq,
                         )
                     } else if cmd == "STATS" {
                         d.format_stats()

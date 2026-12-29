@@ -866,7 +866,7 @@ impl Canvas {
                         }
                     }
                 } else {
-                    let alpha_u = (self.alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                    let alpha_u = (self.alpha.clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
                     for sy in y_start..y_end {
                         let dy = (oy + sy) as usize;
                         let src_row = &src[sy as usize * sw * 4..(sy as usize + 1) * sw * 4];
@@ -876,17 +876,17 @@ impl Canvas {
                         } else {
                             for x in x_start..x_end {
                                 let si = x as usize * 4;
-                                let sa = (src_row[si + 3] as u32 * alpha_u + 127) / 255;
+                                let sa = (src_row[si + 3] as u32 * alpha_u) >> 8;
                                 if sa == 0 { continue; }
                                 let di = (ox + x) as usize * 4;
-                                let inv = 255 - sa;
-                                let sr = (src_row[si] as u32 * alpha_u + 127) / 255;
-                                let sg = (src_row[si + 1] as u32 * alpha_u + 127) / 255;
-                                let sb_c = (src_row[si + 2] as u32 * alpha_u + 127) / 255;
-                                dst_row[di]     = (sr + (dst_row[di] as u32 * inv + 127) / 255).min(255) as u8;
-                                dst_row[di + 1] = (sg + (dst_row[di + 1] as u32 * inv + 127) / 255).min(255) as u8;
-                                dst_row[di + 2] = (sb_c + (dst_row[di + 2] as u32 * inv + 127) / 255).min(255) as u8;
-                                dst_row[di + 3] = (sa + (dst_row[di + 3] as u32 * inv + 127) / 255).min(255) as u8;
+                                let inv = 256 - sa;
+                                let sr = (src_row[si] as u32 * alpha_u) >> 8;
+                                let sg = (src_row[si + 1] as u32 * alpha_u) >> 8;
+                                let sb_c = (src_row[si + 2] as u32 * alpha_u) >> 8;
+                                dst_row[di]     = (sr + ((dst_row[di] as u32 * inv) >> 8)).min(255) as u8;
+                                dst_row[di + 1] = (sg + ((dst_row[di + 1] as u32 * inv) >> 8)).min(255) as u8;
+                                dst_row[di + 2] = (sb_c + ((dst_row[di + 2] as u32 * inv) >> 8)).min(255) as u8;
+                                dst_row[di + 3] = (sa + ((dst_row[di + 3] as u32 * inv) >> 8)).min(255) as u8;
                             }
                         }
                     }
@@ -939,23 +939,6 @@ impl Canvas {
             }
         }
         self.pm.draw_pixmap(0, 0, src, &paint, tf, self.img_mask.as_ref());
-    }
-
-    /// Draw raw premultiplied RGBA pixels (used by `dust::Dust` and `Snip`).
-    pub fn pixels(&mut self, buf: &[u8], w: usize, h: usize, b: R) {
-        if w == 0 || h == 0 || buf.len() < w * h * 4 {
-            return;
-        }
-        let Some(src) = PixmapRef::from_bytes(&buf[..w * h * 4], w as u32, h as u32) else { return };
-        let sb = self.sc(b);
-        let tf = Transform::from_scale(sb.w / w as f32, sb.h / h as f32).post_translate(sb.x, sb.y);
-        let paint = PixmapPaint {
-            opacity: self.alpha,
-            quality: FilterQuality::Bilinear,
-            ..Default::default()
-        };
-        let mask = if self.clip.is_some() { self.clip_mask.as_ref() } else { None };
-        self.pm.draw_pixmap(0, 0, src, &paint, tf, mask);
     }
 
     /// Measure text width in logical pixels.
@@ -1201,25 +1184,6 @@ impl Canvas {
         for (out, px) in dst_n.iter_mut().zip(src_n.chunks_exact(4)) {
             *out = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
         }
-    }
-
-    /// Copy out a rectangular region in premultiplied RGBA (for `dust::Piece` / `Snip`).
-    pub fn grab_piece(&self, b: R) -> (Vec<u8>, usize, usize) {
-        let sb = self.sc(b);
-        let x0 = (sb.x.max(0.0) as usize).min(self.pm.width() as usize);
-        let y0 = (sb.y.max(0.0) as usize).min(self.pm.height() as usize);
-        let x1 = (sb.right().ceil().max(0.0) as usize).min(self.pm.width() as usize);
-        let y1 = (sb.bottom().ceil().max(0.0) as usize).min(self.pm.height() as usize);
-        let (w, h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
-        let mut px = vec![0u8; w * h * 4];
-        let pw = self.pm.width() as usize;
-        let src = self.pm.data();
-        for j in 0..h {
-            let s = ((y0 + j) * pw + x0) * 4;
-            let d = j * w * 4;
-            px[d..d + w * 4].copy_from_slice(&src[s..s + w * 4]);
-        }
-        (px, w, h)
     }
 }
 

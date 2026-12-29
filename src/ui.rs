@@ -7,17 +7,18 @@
 
 use crate::app::{self, autostart_is_on, set_autostart, PAUSED};
 use crate::cut::{self, Sound};
-use crate::dust::{Dust, Piece};
 use crate::gfx::*;
 use crate::media::{self, Clip, Player};
 use crate::motion::Motion;
-use crate::settings::{self, Settings, CORNERS, DATES, KEYS, PRESETS};
+use crate::settings::{self, Settings, DATES, KEYS, PRESETS};
 use crate::{games, icons, screens, share, tidy, toast, update};
 
+mod compress_page;
 mod nav;
 mod settings_page;
 mod widgets;
 
+use compress_page::{CompressFilter, CompressJob, JobStatus};
 use settings_page::{Section, SECTIONS};
 use widgets::{Edit, Field, Menu, OpenMenu, CTL};
 
@@ -133,6 +134,7 @@ enum Page {
     Library,
     Viewer,
     Editor,
+    Compress,
     Settings,
     Values,
 }
@@ -191,6 +193,7 @@ enum Action {
     SetUiScale(u32),
     StartDaemon,
     Preset(u32),
+    CustomPreset,
     SetFps(u32),
     SetHeight(u32),
     QualitySlider,
@@ -204,6 +207,7 @@ enum Action {
     ResetWaylandScreen,
     ScrollBarLib,
     ScrollBarSet,
+    ScrollBarCompress,
     ToggleDesktopAudio,
     SetSoundDev(String),
     ToggleMic,
@@ -227,6 +231,24 @@ enum Action {
     ToggleLog,
     OpenLogFolder,
     BrowseFolder,
+    BrowseCutFolder,
+    ResetCutFolder,
+    BrowseCompressedFolder,
+    ResetCompressedFolder,
+    OpenCompressedFolder,
+    // Batch Compress tab
+    SetCompressFilter(CompressFilter),
+    CompressToggle(PathBuf),
+    CompressSelectAll,
+    CompressSelectNone,
+    CompressStart,
+    CompressCancel,
+    CompressClearBatch,
+    CompressCopyAll,
+    CompressCopyOne(PathBuf),
+    PasteOneByOne,
+    PasteNextManual,
+    PasteStop,
     AddRunningGame(String, String),
     RemoveGame(usize),
     ToggleAddGameMenu,
@@ -249,10 +271,24 @@ struct Hit {
 enum WorkerMsg {
     Thumb(PathBuf, Option<Img>, Option<f64>),
     Strip(PathBuf, Vec<Option<Img>>, Vec<f32>),
+    LibraryUpdated(Vec<Clip>),
+    ExportProgress(Option<f32>, String),
     ExportDone(Result<String, String>, Option<PathBuf>),
+    BatchJobUpdate(usize, JobStatus),
+    BatchFinished,
+    PasteReady { idx: usize, auto: bool },
+    PasteFinished,
     UpdateState(update::State),
-    DaemonStatus(isize, u32, u32, u32, Option<String>),
+    DaemonStatus(isize, u32, u32, u32, u32, Option<String>),
     Devices(Vec<screens::Screen>, Vec<(String, String)>, Vec<(String, String)>),
+}
+
+#[derive(Clone)]
+struct ExportProgress {
+    label: String,
+    frac: Option<f32>,
+    detail: String,
+    started: Instant,
 }
 
 struct UndoEntry {
@@ -260,15 +296,6 @@ struct UndoEntry {
     favs: Vec<PathBuf>,
     page: Page,
     clip: Option<PathBuf>,
-}
-
-struct Snip {
-    px: Vec<u8>,
-    w: usize,
-    h: usize,
-    a: f32,
-    b: f32,
-    t: f32,
 }
 
 struct UiState {
@@ -307,16 +334,40 @@ struct UiState {
     set_scroll: f32,
     set_scroll_target: f32,
     set_max_scroll: f32,
+    compress_scroll: f32,
+    compress_scroll_target: f32,
+    compress_max_scroll: f32,
     scroll_tick: Instant,
 
-    // Daemon status
+    // Batch Compress tab state
+    compress_filter: CompressFilter,
+    compress_selected: HashSet<PathBuf>,
+    compress_jobs: Vec<CompressJob>,
+    compress_running: bool,
+    compress_cancel: Arc<std::sync::atomic::AtomicBool>,
+    compress_started: Option<Instant>,
+    compress_dest: Option<PathBuf>,
+    paste_queue: Vec<PathBuf>,
+    paste_idx: usize,
+    paste_active: bool,
+    paste_auto: bool,
+    paste_cancel: Arc<std::sync::atomic::AtomicBool>,
+
+    // Daemon status & autonomous library watcher
     daemon_state: isize,
     filled_ms: u32,
     size_kb: u32,
     film_ms: u32,
+    last_save_seq: Option<u32>,
     stats_text: String,
     last_ipc: Instant,
     ipc_busy: bool,
+    window_focused: bool,
+    watch_dirs: Arc<Mutex<(PathBuf, PathBuf, PathBuf)>>,
+    watch_poke: Arc<std::sync::atomic::AtomicU64>,
+    watch_quit: Arc<std::sync::atomic::AtomicBool>,
+    new_clips: HashMap<PathBuf, Instant>,
+    pulse_clock: Instant,
 
     // Player & Editor
     player: Option<Player>,
@@ -342,13 +393,11 @@ struct UiState {
     add_game_open: bool,
     running_apps: Vec<(String, String)>,
 
-    // Delete confirmation, Dust animation, Undo, Snip, Banner, Export
+    // Delete confirmation, Undo, Banner, Export
     confirm_delete: Option<Vec<PathBuf>>,
-    dust: Option<(Dust, bool)>, // (dust, reversing)
     undo: Option<UndoEntry>,
-    snip: Option<Snip>,
     banner: Option<(String, Instant, bool)>,
-    exporting: Option<String>,
+    exporting: Option<ExportProgress>,
     update_state: update::State,
 
     // Input & motion
@@ -396,6 +445,13 @@ impl UiState {
                 }
             });
         }
+        let watch_dirs = Arc::new(Mutex::new((
+            s.folder.clone(),
+            s.effective_cut_folder(),
+            s.effective_compressed_folder(),
+        )));
+        let watch_poke = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let watch_quit = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut st = UiState {
             w: WIN.0,
             h: WIN.1,
@@ -430,14 +486,36 @@ impl UiState {
             set_scroll: 0.0,
             set_scroll_target: 0.0,
             set_max_scroll: 0.0,
+            compress_scroll: 0.0,
+            compress_scroll_target: 0.0,
+            compress_max_scroll: 0.0,
             scroll_tick: Instant::now(),
+            compress_filter: CompressFilter::All,
+            compress_selected: HashSet::new(),
+            compress_jobs: vec![],
+            compress_running: false,
+            compress_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            compress_started: None,
+            compress_dest: None,
+            paste_queue: vec![],
+            paste_idx: 0,
+            paste_active: false,
+            paste_auto: false,
+            paste_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             daemon_state: 0,
             filled_ms: 0,
             size_kb: 0,
             film_ms: 0,
+            last_save_seq: None,
             stats_text: String::new(),
             last_ipc: Instant::now() - Duration::from_secs(10),
             ipc_busy: false,
+            window_focused: true,
+            watch_dirs,
+            watch_poke,
+            watch_quit,
+            new_clips: HashMap::new(),
+            pulse_clock: Instant::now(),
             player: None,
             gpu_video: false,
             video_rect: None,
@@ -458,10 +536,8 @@ impl UiState {
             add_game_open: false,
             running_apps: vec![],
             confirm_delete: None,
-            dust: None,
             undo: None,
-            snip: None,
-            banner: updated.then(|| (format!("Updated to Quantize {}", update::VERSION), Instant::now(), false)),
+            banner: updated.then(|| (format!("Updated to v{}", update::VERSION), Instant::now(), false)),
             exporting: None,
             update_state: update::State::Unknown,
             mouse: (-1.0, -1.0),
@@ -477,9 +553,183 @@ impl UiState {
             need_fullscreen: None,
         };
         st.rescan();
+        if !still {
+            st.spawn_library_watcher();
+        }
         st.poll_daemon();
         st.refresh_devices_async();
         st
+    }
+
+    fn spawn_library_watcher(&self) {
+        let dirs = self.watch_dirs.clone();
+        let poke = self.watch_poke.clone();
+        let quit = self.watch_quit.clone();
+        let tx = self.tx.clone();
+        // Seed duration cache from initial scan so background checks never re-probe unchanged clips
+        let mut dur_cache: HashMap<PathBuf, (u64, std::time::SystemTime, Option<f64>)> = self
+            .clips
+            .iter()
+            .map(|c| (c.path.clone(), (c.bytes, c.time, c.len)))
+            .collect();
+        let initial_dirs = dirs.lock().unwrap().clone();
+        let initial_fp = media::library_fingerprint(&initial_dirs.0, &initial_dirs.1, &initial_dirs.2);
+
+        std::thread::spawn(move || {
+            let mut cur_dirs = initial_dirs;
+            let mut last_fp = initial_fp;
+            let mut last_poke = poke.load(std::sync::atomic::Ordering::Relaxed);
+            let mut inotify_fd = media::open_library_inotify(&cur_dirs.0, &cur_dirs.1, &cur_dirs.2);
+
+            while !quit.load(std::sync::atomic::Ordering::Relaxed) {
+                if inotify_fd >= 0 {
+                    let mut pfd = libc::pollfd { fd: inotify_fd, events: libc::POLLIN, revents: 0 };
+                    let _ = unsafe { libc::poll(&mut pfd, 1, 1500) };
+                    if pfd.revents & libc::POLLIN != 0 {
+                        let _ = media::drain_inotify(inotify_fd);
+                        // Brief settle so in-flight atomic rename / write finishes cleanly
+                        std::thread::sleep(Duration::from_millis(80));
+                        let _ = media::drain_inotify(inotify_fd);
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
+
+                if quit.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+
+                let next_dirs = dirs.lock().unwrap().clone();
+                let dirs_changed = next_dirs != cur_dirs;
+                if dirs_changed {
+                    cur_dirs = next_dirs;
+                    if inotify_fd >= 0 {
+                        unsafe { libc::close(inotify_fd); }
+                    }
+                    inotify_fd = media::open_library_inotify(&cur_dirs.0, &cur_dirs.1, &cur_dirs.2);
+                }
+
+                let now_poke = poke.load(std::sync::atomic::Ordering::Relaxed);
+                let poked = now_poke != last_poke;
+                last_poke = now_poke;
+
+                let fp = media::library_fingerprint(&cur_dirs.0, &cur_dirs.1, &cur_dirs.2);
+                if fp != last_fp || dirs_changed || poked {
+                    // Re-scan if fingerprint changed (or directories changed); if poked before file flushed, wait briefly and recheck
+                    let mut final_fp = fp;
+                    if poked && final_fp == last_fp {
+                        std::thread::sleep(Duration::from_millis(180));
+                        final_fp = media::library_fingerprint(&cur_dirs.0, &cur_dirs.1, &cur_dirs.2);
+                    }
+                    if final_fp != last_fp || dirs_changed {
+                        last_fp = final_fp;
+                        let mut clips = media::scan_library(&cur_dirs.0, &cur_dirs.1, &cur_dirs.2);
+                        for c in &mut clips {
+                            let base = if c.kind == media::ClipKind::Cut && c.path.starts_with(&cur_dirs.1) {
+                                &cur_dirs.1
+                            } else {
+                                &cur_dirs.0
+                            };
+                            c.game = Some(games::of_clip(&c.path, base));
+                            if let Some(&(b, t, len)) = dur_cache.get(&c.path) {
+                                if b == c.bytes && t == c.time && len.is_some() {
+                                    c.len = len;
+                                }
+                            }
+                            if c.len.is_none() {
+                                c.len = media::seconds(&c.path);
+                            }
+                        }
+                        dur_cache.clear();
+                        for c in &clips {
+                            dur_cache.insert(c.path.clone(), (c.bytes, c.time, c.len));
+                        }
+                        // Refresh inotify watches so newly created per-game subdirectories are watched too
+                        if inotify_fd >= 0 {
+                            unsafe { libc::close(inotify_fd); }
+                        }
+                        inotify_fd = media::open_library_inotify(&cur_dirs.0, &cur_dirs.1, &cur_dirs.2);
+                        if tx.send(WorkerMsg::LibraryUpdated(clips)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if inotify_fd >= 0 {
+                unsafe { libc::close(inotify_fd); }
+            }
+        });
+    }
+
+    fn sync_watch_dirs(&self) {
+        if let Ok(mut d) = self.watch_dirs.lock() {
+            *d = (
+                self.settings.folder.clone(),
+                self.settings.effective_cut_folder(),
+                self.settings.effective_compressed_folder(),
+            );
+        }
+        self.poke_watcher();
+    }
+
+    fn poke_watcher(&self) {
+        self.watch_poke.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn apply_scanned_clips(&mut self, clips: Vec<Clip>, mark_new: bool) {
+        let old_meta: HashMap<PathBuf, (u64, std::time::SystemTime)> = self
+            .clips
+            .iter()
+            .map(|c| (c.path.clone(), (c.bytes, c.time)))
+            .collect();
+        let new_paths: HashSet<PathBuf> = clips.iter().map(|c| c.path.clone()).collect();
+
+        // Invalidate thumbnails for removed or overwritten clips
+        self.thumbs.retain(|p, _| new_paths.contains(p));
+        self.thumb_req.retain(|p| new_paths.contains(p));
+        self.selected.retain(|p| new_paths.contains(p));
+        self.compress_selected.retain(|p| new_paths.contains(p));
+
+        let now = Instant::now();
+        let mut newly_added = Vec::new();
+        for c in &clips {
+            match old_meta.get(&c.path) {
+                None => {
+                    if mark_new {
+                        self.new_clips.insert(c.path.clone(), now);
+                    }
+                    newly_added.push(c.path.clone());
+                }
+                Some(&(b, t)) if b != c.bytes || t != c.time => {
+                    self.thumbs.remove(&c.path);
+                    self.thumb_req.remove(&c.path);
+                    newly_added.push(c.path.clone());
+                }
+                _ => {}
+            }
+        }
+        // Keep highlight map tidy
+        self.new_clips.retain(|p, t| new_paths.contains(p) && t.elapsed() < Duration::from_secs(6));
+
+        self.clips = clips;
+        self.sort_clips();
+        self.games_seen.clear();
+        for cl in &self.clips {
+            if let Some(ref g) = cl.game {
+                if !self.games_seen.contains(g) {
+                    self.games_seen.push(g.clone());
+                }
+            }
+        }
+        if let Some(ref gf) = self.game_filter {
+            if !self.games_seen.contains(gf) {
+                self.game_filter = None;
+            }
+        }
+        for p in newly_added.into_iter().take(6) {
+            self.request_thumb(&p);
+        }
     }
 
     fn effective_scale(&self) -> f32 {
@@ -508,24 +758,32 @@ impl UiState {
     }
 
     fn rescan(&mut self) {
-        let root = self.settings.folder.clone();
-        let mut clips = media::scan(&root);
+        let raw_root = self.settings.folder.clone();
+        let cut_root = self.settings.effective_cut_folder();
+        let comp_root = self.settings.effective_compressed_folder();
+        let mut clips = media::scan_library(&raw_root, &cut_root, &comp_root);
+        let old_durs: HashMap<PathBuf, (u64, std::time::SystemTime, Option<f64>)> = self
+            .clips
+            .iter()
+            .map(|c| (c.path.clone(), (c.bytes, c.time, c.len)))
+            .collect();
         for c in &mut clips {
-            c.game = Some(games::of_clip(&c.path, &root));
+            let base = if c.kind == media::ClipKind::Cut && c.path.starts_with(&cut_root) {
+                &cut_root
+            } else {
+                &raw_root
+            };
+            c.game = Some(games::of_clip(&c.path, base));
+            if let Some(&(b, t, len)) = old_durs.get(&c.path) {
+                if b == c.bytes && t == c.time && len.is_some() {
+                    c.len = len;
+                }
+            }
             if c.len.is_none() {
                 c.len = media::seconds(&c.path);
             }
         }
-        self.clips = clips;
-        self.sort_clips();
-        self.games_seen.clear();
-        for cl in &self.clips {
-            if let Some(ref g) = cl.game {
-                if !self.games_seen.contains(g) {
-                    self.games_seen.push(g.clone());
-                }
-            }
-        }
+        self.apply_scanned_clips(clips, false);
     }
 
     fn sort_clips(&mut self) {
@@ -582,6 +840,18 @@ impl UiState {
         self.banner = Some((msg.into(), Instant::now(), bad));
     }
 
+    /// Notify in-app when focused, and also send an OS-native notification when outside the app.
+    fn notify_bg(&mut self, title: &str, body: impl Into<String>, bad: bool) {
+        let body = body.into();
+        self.notify(body.clone(), bad);
+        if !self.window_focused && self.settings.popup {
+            let t = title.to_string();
+            std::thread::spawn(move || {
+                let _ = toast::notify_native(&t, &body, bad, None);
+            });
+        }
+    }
+
     fn poll_daemon(&mut self) {
         if self.ipc_busy {
             return;
@@ -591,9 +861,9 @@ impl UiState {
         let want_stats = self.page == Page::Values;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let (st, filled, sz, film, _, _) = app::ipc_status();
+            let (st, filled, sz, film, _, _, save_seq) = app::ipc_status();
             let stats = want_stats.then(app::ipc_stats);
-            let _ = tx.send(WorkerMsg::DaemonStatus(st, filled, sz, film, stats));
+            let _ = tx.send(WorkerMsg::DaemonStatus(st, filled, sz, film, save_seq, stats));
         });
     }
 
@@ -601,20 +871,20 @@ impl UiState {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = app::ipc_send(cmd);
-            let (st, filled, sz, film, _, _) = app::ipc_status();
-            let _ = tx.send(WorkerMsg::DaemonStatus(st, filled, sz, film, None));
+            let (st, filled, sz, film, _, _, save_seq) = app::ipc_status();
+            let _ = tx.send(WorkerMsg::DaemonStatus(st, filled, sz, film, save_seq, None));
         });
     }
 
     fn start_daemon_bg(&mut self) {
         if let Ok(exe) = app::exe() {
             let _ = std::process::Command::new(exe).spawn();
-            self.notify("Starting Quantize background recorder...", false);
+            self.notify("Starting recorder...", false);
             let tx = self.tx.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(600));
-                let (st, filled, sz, film, _, _) = app::ipc_status();
-                let _ = tx.send(WorkerMsg::DaemonStatus(st, filled, sz, film, None));
+                let (st, filled, sz, film, _, _, save_seq) = app::ipc_status();
+                let _ = tx.send(WorkerMsg::DaemonStatus(st, filled, sz, film, save_seq, None));
             });
         }
     }
@@ -687,28 +957,74 @@ impl UiState {
                         self.waveform = wf;
                     }
                 }
+                WorkerMsg::LibraryUpdated(clips) => {
+                    self.apply_scanned_clips(clips, true);
+                }
+                WorkerMsg::ExportProgress(frac, detail) => {
+                    if let Some(ref mut exp) = self.exporting {
+                        exp.frac = frac;
+                        exp.detail = detail;
+                    }
+                }
                 WorkerMsg::ExportDone(res, new_path) => {
                     self.exporting = None;
                     match res {
                         Ok(msg) => {
-                            self.notify(msg, false);
+                            self.notify_bg("Quantize", msg, false);
                             self.rescan();
+                            self.poke_watcher();
                             if let Some(p) = new_path {
                                 self.open_clip(p, self.page == Page::Editor);
                             }
                         }
-                        Err(e) => self.notify(e, true),
+                        Err(e) => self.notify_bg("Quantize", e, true),
                     }
+                }
+                WorkerMsg::BatchJobUpdate(idx, status) => {
+                    if let Some(j) = self.compress_jobs.get_mut(idx) {
+                        j.status = status;
+                    }
+                }
+                WorkerMsg::BatchFinished => {
+                    self.compress_running = false;
+                    let done = self.compress_jobs.iter().filter(|j| matches!(j.status, JobStatus::Done { .. })).count();
+                    let failed = self.compress_jobs.iter().filter(|j| matches!(j.status, JobStatus::Failed(_))).count();
+                    if done > 0 && failed == 0 {
+                        self.notify_bg("Compression complete", format!("Compressed {done} {} for Discord", if done == 1 { "clip" } else { "clips" }), false);
+                    } else if done > 0 {
+                        self.notify_bg("Compression finished", format!("Compressed {done}, {failed} failed"), true);
+                    } else if failed > 0 {
+                        self.notify_bg("Compression failed", "No clips were compressed", true);
+                    }
+                }
+                WorkerMsg::PasteReady { idx, auto } => {
+                    self.paste_idx = idx;
+                    self.paste_active = true;
+                    self.paste_auto = auto;
+                    if let Some(p) = self.paste_queue.get(idx).cloned() {
+                        self.mark_job_copied(&p);
+                    }
+                }
+                WorkerMsg::PasteFinished => {
+                    self.paste_active = false;
+                    self.paste_auto = false;
+                    self.notify_bg("Quantize", "All clips pasted to Discord", false);
                 }
                 WorkerMsg::UpdateState(st) => {
                     self.update_state = st;
                 }
-                WorkerMsg::DaemonStatus(st, filled, sz, film, stats) => {
+                WorkerMsg::DaemonStatus(st, filled, sz, film, save_seq, stats) => {
                     self.ipc_busy = false;
                     self.daemon_state = st;
                     self.filled_ms = filled;
                     self.size_kb = sz;
                     self.film_ms = film;
+                    if let Some(prev) = self.last_save_seq {
+                        if save_seq != prev {
+                            self.poke_watcher();
+                        }
+                    }
+                    self.last_save_seq = Some(save_seq);
                     if let Some(s) = stats {
                         self.stats_text = s;
                     }
@@ -723,7 +1039,7 @@ impl UiState {
         dirty
     }
 
-    fn start_export_cut(&mut self, overwrite: bool, canvas: &Canvas) {
+    fn start_export_cut(&mut self, overwrite: bool) {
         let Some(ref pl) = self.player else { return };
         if self.exporting.is_some() { return; }
         let src = pl.path.clone();
@@ -735,35 +1051,52 @@ impl UiState {
             no_video: false,
             bitrate: 0,
         };
-        let dur = pl.duration.max(0.01);
-        // Capture Snip animation snapshot of timeline
-        let tl = self.track;
-        let (px, sw, sh) = canvas.grab_piece(tl);
-        if sw > 0 && sh > 0 {
-            self.snip = Some(Snip { px, w: sw, h: sh, a: (a / dur) as f32, b: (b / dur) as f32, t: 0.0 });
-        }
 
-        self.exporting = Some("Saving cut...".into());
+        self.exporting = Some(ExportProgress {
+            label: if overwrite { "Overwriting clip...".into() } else { "Saving cut...".into() },
+            frac: None,
+            detail: "Trimming & muxing...".into(),
+            started: Instant::now(),
+        });
         let tx = self.tx.clone();
         let game = games::label(&src);
+        let cut_root = self.settings.effective_cut_folder();
+        let per_game = self.settings.folders;
         std::thread::spawn(move || {
             let out = if overwrite {
                 src.with_extension("oc-ow.mp4")
             } else {
+                let target_dir = if per_game {
+                    let sub = settings::file_name(game.as_deref().unwrap_or(games::DESKTOP));
+                    if sub.is_empty() { cut_root.clone() } else { cut_root.join(sub) }
+                } else {
+                    cut_root.clone()
+                };
+                let _ = std::fs::create_dir_all(&target_dir);
                 let stem = src.file_stem().unwrap_or_default().to_string_lossy();
-                let mut cand = src.with_file_name(format!("{stem} (cut).mp4"));
+                let mut cand = target_dir.join(format!("{stem} (cut).mp4"));
                 let mut i = 2;
                 while cand.exists() {
-                    cand = src.with_file_name(format!("{stem} (cut {i}).mp4"));
+                    cand = target_dir.join(format!("{stem} (cut {i}).mp4"));
                     i += 1;
                 }
                 cand
             };
+            let _ = tx.send(WorkerMsg::ExportProgress(Some(0.25), "Processing video & audio...".into()));
             let res = cut::cut(&src, &out, a, b, &how);
             match res {
                 Ok(()) => {
+                    let _ = tx.send(WorkerMsg::ExportProgress(Some(1.0), "100%".into()));
                     let final_path = if overwrite {
-                        if std::fs::rename(&out, &src).is_ok() { src } else { out }
+                        // If source wasn't .mp4 (e.g. .webm/.mkv), replace with .mp4 cleanly or rename in place if .mp4
+                        let same_ext = src.extension().map(|e| e.eq_ignore_ascii_case("mp4")).unwrap_or(false);
+                        if same_ext {
+                            if std::fs::rename(&out, &src).is_ok() { src } else { out }
+                        } else {
+                            let dst_mp4 = src.with_extension("mp4");
+                            let _ = std::fs::remove_file(&src);
+                            if std::fs::rename(&out, &dst_mp4).is_ok() { dst_mp4 } else { out }
+                        }
                     } else {
                         out
                     };
@@ -785,26 +1118,57 @@ impl UiState {
 
     fn start_share_discord(&mut self, path: PathBuf) {
         if self.exporting.is_some() { return; }
-        let (a, b, how) = if let Some(ref pl) = self.player.as_ref().filter(|p| p.path == path) {
+        let (a, b, how, clip_dur) = if let Some(ref pl) = self.player.as_ref().filter(|p| p.path == path) {
+            let (ta, tb) = if self.page == Page::Editor { (self.trim_a, self.trim_b) } else { (0.0, pl.duration) };
             (
-                if self.page == Page::Editor { self.trim_a } else { 0.0 },
-                if self.page == Page::Editor { self.trim_b } else { pl.duration },
+                ta,
+                tb,
                 Sound { gain: pl.gain, parts: pl.part_gains, only_mix: true, no_video: false, bitrate: 0 },
+                (tb - ta).max(0.5),
             )
         } else {
-            (0.0, 1e9, Sound::SAME)
+            (0.0, 1e9, Sound::SAME, media::seconds(&path).unwrap_or(15.0).max(0.5))
         };
         let mb = self.settings.discord_mb;
-        self.exporting = Some(format!("Preparing for Discord ({mb} MB)..."));
+        let dest_dir = self.settings.effective_compressed_folder();
+        self.exporting = Some(ExportProgress {
+            label: format!("Compressing for Discord ({mb} MB)"),
+            frac: Some(0.0),
+            detail: "Starting...".into(),
+            started: Instant::now(),
+        });
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            match share::small(&path, a, b, &how, mb, &|_| {}) {
+            let t0 = Instant::now();
+            let last_emit = Mutex::new(Instant::now() - Duration::from_secs(1));
+            let tx_p = tx.clone();
+            match share::small_to(&path, Some(&dest_dir), a, b, &how, mb, &|frac| {
+                let mut le = last_emit.lock().unwrap();
+                if frac >= 0.99 || le.elapsed() >= Duration::from_millis(60) {
+                    *le = Instant::now();
+                    let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as u32;
+                    let el = t0.elapsed().as_secs_f64().max(0.05);
+                    let mut parts = vec![format!("{pct}%")];
+                    if frac > 0.03 {
+                        let spd = clip_dur * frac as f64 / el;
+                        if spd > 0.05 {
+                            parts.push(format!("{spd:.1}x"));
+                        }
+                        if frac < 0.98 {
+                            let eta = ((el / frac as f64) * (1.0 - frac as f64)).ceil() as u32;
+                            parts.push(format!("~{eta}s left"));
+                        }
+                    }
+                    let _ = tx_p.send(WorkerMsg::ExportProgress(Some(frac.clamp(0.0, 1.0)), parts.join(" · ")));
+                }
+            }) {
                 Ok((out, _lost)) => {
                     let copied = media::copy_files_to_clipboard(&[out.clone()]);
+                    let sz_mb = std::fs::metadata(&out).map_or(0.0, |m| m.len() as f64 / 1e6);
                     let msg = if copied {
-                        format!("Copied for Discord ({:.1} MB)", std::fs::metadata(&out).map_or(0.0, |m| m.len() as f64 / 1e6))
+                        format!("Copied for Discord ({sz_mb:.1} MB) · saved to {}", dest_dir.display())
                     } else {
-                        format!("Saved Discord copy to {}", out.display())
+                        format!("Saved Discord copy ({sz_mb:.1} MB) to {}", out.display())
                     };
                     let _ = tx.send(WorkerMsg::ExportDone(Ok(msg), None));
                 }
@@ -815,7 +1179,7 @@ impl UiState {
         });
     }
 
-    fn execute(&mut self, act: Action, canvas: &Canvas) {
+    fn execute(&mut self, act: Action, _canvas: &Canvas) {
         if !matches!(act, Action::OpenMenu(_) | Action::Nop) {
             self.menu = None;
         }
@@ -880,7 +1244,7 @@ impl UiState {
                     self.start_daemon_bg();
                 } else {
                     self.send_daemon_cmd("SAVE");
-                    self.notify("Saving replay clip...", false);
+                    self.notify("Saving clip...", false);
                 }
             }
             Action::ToggleRecord => {
@@ -927,9 +1291,9 @@ impl UiState {
             }
             Action::CopyClip(p) => {
                 if media::copy_files_to_clipboard(&[p]) {
-                    self.notify("Clip copied to clipboard", false);
+                    self.notify("Copied to clipboard", false);
                 } else {
-                    self.notify("Install wl-clipboard or xclip to copy files", true);
+                    self.notify("Install wl-clipboard or xclip to copy", true);
                 }
             }
             Action::ShareDiscord(p) => self.start_share_discord(p),
@@ -942,15 +1306,6 @@ impl UiState {
             Action::CancelDelete => self.confirm_delete = None,
             Action::ConfirmDelete => {
                 if let Some(paths) = self.confirm_delete.take() {
-                    // Build Dust animation from panel area
-                    let area = self.main_area();
-                    let (px, pw, ph) = canvas.grab_piece(area);
-                    if pw > 0 && ph > 0 {
-                        let piece = Piece { px, w: pw, h: ph, x: area.x * self.scale, y: area.y * self.scale };
-                        if let Some(d) = Dust::new(vec![piece], (self.w * self.scale, self.h * self.scale), r(0.0, 0.0, self.w * self.scale, self.h * self.scale), self.scale) {
-                            self.dust = Some((d, false));
-                        }
-                    }
                     let was_page = self.page;
                     let was_clip = self.player.as_ref().map(|p| p.path.clone());
                     let favs_had: Vec<PathBuf> = paths.iter().filter(|p| self.favorites.contains(*p)).cloned().collect();
@@ -968,7 +1323,7 @@ impl UiState {
                         }
                         self.undo = Some(UndoEntry { pairs, favs: favs_had, page: was_page, clip: was_clip });
                         self.rescan();
-                        self.notify("Moved to Trash — Ctrl+Z to undo", false);
+                        self.notify("Moved to Trash · Ctrl+Z to undo", false);
                     }
                 }
             }
@@ -978,10 +1333,6 @@ impl UiState {
                     if !restored.is_empty() {
                         for f in u.favs { self.favorites.insert(f); }
                         self.save_favorites();
-                        if let Some((ref mut d, ref mut back)) = self.dust {
-                            *back = true;
-                            d.rest();
-                        }
                         self.rescan();
                         if let Some(c) = u.clip {
                             if u.page != Page::Library && c.exists() {
@@ -1059,29 +1410,48 @@ impl UiState {
             }
             Action::PartMute(i) => {
                 if let Some(ref mut pl) = self.player {
-                    pl.part_gains[i] = if pl.part_gains[i] > 0.01 { 0.0 } else { 1.0 };
-                    pl.sync_audio(None);
+                    pl.toggle_part_mute(i);
                 }
             }
             Action::ResetPartGains => {
                 if let Some(ref mut pl) = self.player {
                     pl.part_gains = [1.0; crate::audio::MAX_PARTS];
+                    pl.saved_part_gains = [1.0; crate::audio::MAX_PARTS];
                     pl.sync_audio(None);
                 }
             }
-            Action::CutSaveNew => self.start_export_cut(false, canvas),
-            Action::CutOverwrite => self.start_export_cut(true, canvas),
+            Action::CutSaveNew => self.start_export_cut(false),
+            Action::CutOverwrite => self.start_export_cut(true),
             // Settings actions
             Action::Preset(id) => {
                 if let Some(&(_, _, h, fps, q)) = PRESETS.iter().find(|p| p.0 == id) {
+                    self.settings.remember_custom_preset();
                     self.settings.height = h;
                     self.settings.fps = fps;
                     self.settings.quality = q;
                     self.save_settings();
                 }
             }
-            Action::SetFps(f) => { self.settings.fps = f.clamp(10, 240); self.save_settings(); }
-            Action::SetHeight(h) => { self.settings.height = h; self.save_settings(); }
+            Action::CustomPreset => {
+                if let Some((h, fps, q)) = self.settings.custom_preset {
+                    self.settings.height = h;
+                    self.settings.fps = fps;
+                    self.settings.quality = q;
+                    self.save_settings();
+                } else if self.settings.is_builtin_preset() {
+                    self.notify("Adjust Resolution, Frame rate or Quality to save your Custom preset", false);
+                }
+            }
+            Action::SetFps(f) => {
+                self.settings.fps = f.clamp(10, 240);
+                self.settings.remember_custom_preset();
+                self.save_settings();
+            }
+            Action::SetHeight(h) => {
+                self.settings.height = h;
+                self.settings.remember_custom_preset();
+                self.save_settings();
+            }
             Action::KeyListen(i) => self.listening_key = Some(Some(i)),
             Action::RecordKeyListen => self.listening_key = Some(None),
             Action::RecordKeyClear => { self.settings.record_vk = 0; self.settings.record_mods = 0; self.save_settings(); }
@@ -1144,12 +1514,114 @@ impl UiState {
                 }
             }
             Action::BrowseFolder => {
-                if let Some(f) = media::pick_folder(&self.settings.folder) {
+                if let Some(f) = media::pick_folder_titled(&self.settings.folder, "Quantize — Raw clips folder") {
                     self.settings.folder = f;
                     self.save_settings();
                     self.rescan();
+                    self.sync_watch_dirs();
                 }
             }
+            Action::BrowseCutFolder => {
+                let start = self.settings.effective_cut_folder();
+                if let Some(f) = media::pick_folder_titled(&start, "Quantize — Cut clips folder") {
+                    self.settings.cut_folder = if f == self.settings.folder { PathBuf::new() } else { f };
+                    self.save_settings();
+                    self.rescan();
+                    self.sync_watch_dirs();
+                }
+            }
+            Action::ResetCutFolder => {
+                self.settings.cut_folder.clear();
+                self.save_settings();
+                self.rescan();
+                self.sync_watch_dirs();
+            }
+            Action::BrowseCompressedFolder => {
+                let start = self.settings.effective_compressed_folder();
+                if let Some(f) = media::pick_folder_titled(&start, "Quantize — Compressed clips folder") {
+                    self.settings.compressed_folder = f;
+                    self.save_settings();
+                    self.rescan();
+                    self.sync_watch_dirs();
+                }
+            }
+            Action::ResetCompressedFolder => {
+                self.settings.compressed_folder.clear();
+                self.save_settings();
+                self.rescan();
+                self.sync_watch_dirs();
+            }
+            Action::OpenCompressedFolder => {
+                let dir = self.compress_dest.clone().unwrap_or_else(|| self.settings.effective_compressed_folder());
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+            }
+            Action::SetCompressFilter(f) => {
+                self.compress_filter = f;
+                self.compress_scroll = 0.0;
+                self.compress_scroll_target = 0.0;
+            }
+            Action::CompressToggle(p) => {
+                if !self.compress_selected.remove(&p) {
+                    self.compress_selected.insert(p);
+                }
+            }
+            Action::CompressSelectAll => {
+                let idxs = self.compress_visible_indices();
+                for i in idxs {
+                    self.compress_selected.insert(self.clips[i].path.clone());
+                }
+            }
+            Action::CompressSelectNone => self.compress_selected.clear(),
+            Action::CompressStart => self.start_batch_compress(),
+            Action::CompressCancel => {
+                self.compress_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.notify("Cancelling after current clip...", false);
+            }
+            Action::CompressClearBatch => {
+                if !self.compress_running {
+                    self.stop_paste_queue();
+                    self.compress_jobs.clear();
+                    self.compress_selected.clear();
+                    self.compress_scroll = 0.0;
+                    self.compress_scroll_target = 0.0;
+                }
+            }
+            Action::CompressCopyAll => {
+                let done: Vec<PathBuf> = self
+                    .compress_jobs
+                    .iter()
+                    .filter_map(|j| match &j.status {
+                        JobStatus::Done { out, .. } => Some(out.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if !done.is_empty() {
+                    if media::copy_files_to_clipboard(&done) {
+                        for p in &done {
+                            self.mark_job_copied(p);
+                        }
+                        self.notify(
+                            format!("Copied {} {} to clipboard", done.len(), if done.len() == 1 { "clip" } else { "clips" }),
+                            false,
+                        );
+                    } else {
+                        self.notify("Install wl-clipboard or xclip to copy files", true);
+                    }
+                }
+            }
+            Action::CompressCopyOne(p) => {
+                if media::copy_files_to_clipboard(&[p.clone()]) {
+                    self.mark_job_copied(&p);
+                    let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    self.notify(format!("Copied \"{name}\" for Discord"), false);
+                } else {
+                    self.notify("Install wl-clipboard or xclip to copy files", true);
+                }
+            }
+            Action::PasteOneByOne => self.start_paste_one_by_one(0),
+            Action::PasteNextManual => self.paste_next_manual(),
+            Action::PasteStop => self.stop_paste_queue(),
             Action::ToggleAddGameMenu => {
                 self.add_game_open = !self.add_game_open;
                 if self.add_game_open {
@@ -1178,9 +1650,16 @@ impl UiState {
                 if let Some(v) = self.update_state.version().map(|s| s.to_string()) {
                     let st = self.daemon_state;
                     let tx = self.tx.clone();
-                    self.update_state = update::State::Loading(v.clone(), 0.2);
+                    self.update_state = update::State::Loading(
+                        v.clone(),
+                        update::Progress { frac: 0.0, downloaded: 0, total: 0, speed_bps: 0.0, stage: "Connecting" },
+                    );
                     std::thread::spawn(move || {
-                        if update::install(&v, &|_| {}) {
+                        let v_cb = v.clone();
+                        let tx_cb = tx.clone();
+                        if update::install(&v, &|p| {
+                            let _ = tx_cb.send(WorkerMsg::UpdateState(update::State::Loading(v_cb.clone(), p)));
+                        }) {
                             update::restart(st);
                             std::process::exit(0);
                         } else {
@@ -1213,7 +1692,8 @@ impl UiState {
             | Action::MicVolSlider
             | Action::KeyLengthSlider(_)
             | Action::ScrollBarLib
-            | Action::ScrollBarSet => {}
+            | Action::ScrollBarSet
+            | Action::ScrollBarCompress => {}
         }
     }
 
@@ -1227,7 +1707,7 @@ impl UiState {
             | Action::QualitySlider
             | Action::MicVolSlider
             | Action::KeyLengthSlider(_) => CursorIcon::EwResize,
-            Action::DragGain | Action::ScrollBarLib | Action::ScrollBarSet => CursorIcon::NsResize,
+            Action::DragGain | Action::ScrollBarLib | Action::ScrollBarSet | Action::ScrollBarCompress => CursorIcon::NsResize,
             Action::SearchBox => CursorIcon::Text,
             _ => CursorIcon::Pointer,
         };
@@ -1267,33 +1747,37 @@ impl UiState {
     fn btn_tip(&mut self, c: &mut Canvas, b: R, label: &str, icon: Option<&str>, active: bool, primary: bool, act: Action, tip: Option<&'static str>) {
         let hov = self.hit_ex(b, act, CursorIcon::Pointer, tip);
         let down = self.is_pressed(b) && hov;
-        let h = self.mo.on(("btn", b.x as i32, b.y as i32, label), hov, 14.0);
-        let db = if down { r(b.x, b.y + 1.0, b.w, b.h) } else { b };
+        let key = (b.x as i32, b.y as i32, label);
+        let h = self.mo.on(("btn", key), hov, 11.0);
+        let p = self.mo.on(("btnp", key), down, 8.0);
+        // Subtle tactile press depth (keeps hit rect stationary to avoid edge jitter)
+        let db = r(b.x, b.y + 1.4 * p, b.w, b.h);
         if primary {
-            let bg = if down { C(0xd0d0d0, 1.0) } else { mix(WHITE, C(0xeaeaea, 1.0), h) };
-            c.fill(db, 8.0, bg);
-            if h > 0.05 && !down {
-                c.ring(db.grow(0.5), 8.5, wa(0.28 * h), 1.0);
+            let bg = mix(mix(WHITE, C(0xf3f3f3, 1.0), h), C(0xc8c8c8, 1.0), p);
+            if h > 0.04 && p < 0.5 {
+                c.ring(db.grow(1.0), 9.0, wa(0.24 * h * (1.0 - p)), 1.5);
             }
+            c.fill(db, 8.0, bg);
             self.label_in(c, db, label, icon, 12.5, true, INK);
         } else {
-            let bg = if down {
-                C(0x2d2d2d, 1.0)
-            } else if active {
-                mix(C(0x282828, 1.0), C(0x323232, 1.0), h)
+            let base = if active {
+                mix(C(0x282828, 1.0), C(0x353535, 1.0), h)
             } else {
-                mix(C(0x161616, 1.0), C(0x242424, 1.0), h)
+                mix(C(0x161616, 1.0), C(0x262626, 1.0), h)
             };
+            let bg = mix(base, C(0x303030, 1.0), p);
             c.fill(db, 8.0, bg);
-            let border = if down {
-                wa(0.40)
-            } else if active {
-                wa(0.32 + 0.10 * h)
+            // Crisp top highlight sheen on hover
+            if h > 0.05 && p < 0.5 {
+                c.fill(r(db.x + 6.0, db.y + 0.5, (db.w - 12.0).max(0.0), 1.0), 0.0, wa(0.18 * h * (1.0 - p)));
+            }
+            let border = if active {
+                wa(0.32 + 0.14 * h + 0.12 * p)
             } else {
-                wa(0.11 + 0.18 * h)
+                wa(0.11 + 0.24 * h + 0.16 * p)
             };
             c.ring(db.grow(-0.5), 7.5, border, 1.0);
-            let tc = if active || h > 0.5 { WHITE } else { TEXT };
+            let tc = if active { WHITE } else { mix(TEXT, WHITE, h.max(p)) };
             self.label_in(c, db, label, icon, 12.5, active, tc);
         }
     }
@@ -1302,16 +1786,18 @@ impl UiState {
         let hit_r = r(bar.x - 6.0, bar.y - 6.0, bar.w + 12.0, bar.h + 12.0);
         let dragging_this = self.dragging.as_ref() == Some(&act);
         let hov = self.hit_ex(hit_r, act, CursorIcon::EwResize, tip) || dragging_this;
-        let h = self.mo.on(("sld", bar.x as i32, bar.y as i32), hov, 14.0);
+        let h = self.mo.on(("sld", bar.x as i32, bar.y as i32), hov, 12.0);
+        let d = self.mo.on(("sldd", bar.x as i32, bar.y as i32), dragging_this, 10.0);
         let cy = bar.y + bar.h * 0.5;
         let f = frac.clamp(0.0, 1.0);
-        c.fill(r(bar.x, cy - 2.5, bar.w, 5.0), 2.5, mix(C(0x2a2a2a, 1.0), C(0x363636, 1.0), h));
-        c.fill(r(bar.x, cy - 2.5, bar.w * f, 5.0), 2.5, WHITE);
+        let th = 4.5 + 1.0 * h;
+        c.fill(r(bar.x, cy - th * 0.5, bar.w, th), th * 0.5, mix(C(0x2a2a2a, 1.0), C(0x3a3a3a, 1.0), h));
+        c.fill(r(bar.x, cy - th * 0.5, bar.w * f, th), th * 0.5, WHITE);
         let tx = bar.x + bar.w * f;
-        if h > 0.05 {
-            c.circle(tx, cy, 10.0 + 2.0 * h, wa(0.16 * h));
+        if h > 0.04 {
+            c.circle(tx, cy, 10.5 + 2.5 * h + 1.5 * d, wa((0.16 + 0.08 * d) * h));
         }
-        c.circle(tx, cy, 6.0 + 1.5 * h, WHITE);
+        c.circle(tx, cy, 6.0 + 1.5 * h + 0.6 * d, WHITE);
     }
 
     fn toggle(&mut self, c: &mut Canvas, b: R, on: bool, act: Action) {
@@ -1322,14 +1808,20 @@ impl UiState {
         // Key by Action discriminant (not screen coordinates) and initialize `first = target` so
         // toggles NEVER flicker to Off while scrolling or when navigating between pages.
         let key = std::mem::discriminant(&act);
-        let hov = self.hit_ex(b.grow(3.0), act, CursorIcon::Pointer, tip);
-        let h = self.mo.to(("togh", key), if hov { 1.0 } else { 0.0 }, if hov { 1.0 } else { 0.0 }, 14.0);
+        let hit_b = b.grow(3.0);
+        let hov = self.hit_ex(hit_b, act, CursorIcon::Pointer, tip);
+        let down = self.is_pressed(hit_b) && hov;
+        let h = self.mo.to(("togh", key), if hov { 1.0 } else { 0.0 }, if hov { 1.0 } else { 0.0 }, 12.0);
+        let p = self.mo.to(("togp", key), 0.0, if down { 1.0 } else { 0.0 }, 9.0);
         let target = if on { 1.0 } else { 0.0 };
-        let k = self.mo.to(("tog", key), target, target, 24.0);
-        c.fill(b, b.h * 0.5, mix(mix(C(0x222222, 1.0), C(0x2d2d2d, 1.0), h), WHITE, k));
-        c.ring(b.grow(-0.5), b.h * 0.5, wa(0.16 + 0.16 * h), 1.0);
-        let rad = b.h * 0.5 - 3.0;
-        let cx = b.x + 3.0 + rad + k * (b.w - b.h);
+        let k = self.mo.to(("tog", key), target, target, 20.0);
+        c.fill(b, b.h * 0.5, mix(mix(C(0x222222, 1.0), C(0x303030, 1.0), h), WHITE, k));
+        c.ring(b.grow(-0.5), b.h * 0.5, wa(0.16 + 0.22 * h + 0.12 * p), 1.0);
+        let rad = b.h * 0.5 - 3.0 + 0.5 * h - 0.5 * p;
+        let cx = b.x + 3.0 + (b.h * 0.5 - 3.0) + k * (b.w - b.h);
+        if h > 0.05 {
+            c.circle(cx, b.y + b.h * 0.5, rad + 3.0 * h, wa(0.14 * h));
+        }
         c.circle(cx, b.y + b.h * 0.5, rad, mix(SUB, INK, k));
     }
 
@@ -1350,6 +1842,12 @@ impl UiState {
             scrolling = true;
         } else {
             self.set_scroll = self.set_scroll_target;
+        }
+        if (self.compress_scroll_target - self.compress_scroll).abs() > 0.25 {
+            self.compress_scroll += (self.compress_scroll_target - self.compress_scroll) * sk;
+            scrolling = true;
+        } else {
+            self.compress_scroll = self.compress_scroll_target;
         }
 
         self.mo.frame();
@@ -1382,71 +1880,87 @@ impl UiState {
             c.edge(main, 12.0, wa(0.10), wa(0.04));
         }
 
+        // Smooth lightweight page fade on non-video pages (keeps GPU video punch_hole pixel-exact)
+        let page_fade = if matches!(self.page, Page::Viewer | Page::Editor) {
+            1.0
+        } else {
+            self.mo.to(("page_in", self.page), 0.0, 1.0, 16.0)
+        };
+        c.set_alpha(0.35 + 0.65 * page_fade);
         match self.page {
             Page::Library => self.draw_library(c, main),
             Page::Viewer => self.draw_viewer(c, main),
             Page::Editor => self.draw_editor(c, main),
+            Page::Compress => self.draw_compress(c, main),
             Page::Settings => self.draw_settings(c, main),
             Page::Values => self.draw_values(c, main),
         }
+        c.set_alpha(1.0);
 
         self.mouse = mouse;
         self.draw_menu(c);
 
-        // Dust delete / undo animation overlay
-        if let Some((ref mut dust, back)) = self.dust {
-            let dt = self.mo.step().max(0.008);
-            if back {
-                if !dust.back(dt) {
-                    self.dust = None;
-                } else {
-                    dust.draw(c);
-                    self.mo.busy = true;
+        // Export progress bar overlay (with percentage, speed/ETA, and animated bar)
+        if let Some(ref exp) = self.exporting {
+            let bw = 310.0;
+            let bh = 56.0;
+            let bx = r(self.w - bw - 22.0, self.h - bh - 18.0, bw, bh);
+            c.shadow(bx, 10.0, 12.0, 0.55);
+            c.fill(bx, 10.0, C(0x1a1a1a, 0.98));
+            c.ring(bx.grow(-0.5), 9.5, wa(0.20), 1.0);
+            c.text(&exp.label, r(bx.x + 12.0, bx.y + 8.0, bx.w - 130.0, 18.0), 12.0, true, Al::L, WHITE);
+            c.text(&exp.detail, r(bx.right() - 122.0, bx.y + 8.0, 110.0, 18.0), 11.5, true, Al::R, SUB);
+            let bar = r(bx.x + 12.0, bx.y + 34.0, bx.w - 24.0, 8.0);
+            c.fill(bar, 4.0, WELL);
+            if let Some(frac) = exp.frac {
+                let fw = (bar.w * frac.clamp(0.0, 1.0)).max(if frac > 0.005 { 8.0 } else { 0.0 });
+                if fw > 0.0 {
+                    c.fill(r(bar.x, bar.y, fw, bar.h), 4.0, WHITE);
                 }
             } else {
-                dust.t += dt;
-                dust.draw(c);
-                if dust.ends() {
-                    dust.rest();
-                } else {
-                    self.mo.busy = true;
-                }
+                let phase = (exp.started.elapsed().as_secs_f32() * 0.9) % 1.0;
+                let seg_w = bar.w * 0.35;
+                let sx = bar.x + (bar.w - seg_w) * phase;
+                c.fill(r(sx, bar.y, seg_w, bar.h), 4.0, WHITE);
+                self.mo.busy = true;
             }
         }
 
-        // Export progress bar
-        if let Some(ref label) = self.exporting {
-            let bw = 260.0;
-            let bx = r(self.w - bw - 22.0, self.h - 54.0, bw, 36.0);
-            c.shadow(bx, 10.0, 12.0, 0.5);
-            c.fill(bx, 10.0, C(0x1a1a1a, 0.98));
-            c.ring(bx.grow(-0.5), 9.5, wa(0.18), 1.0);
-            c.text(label, bx.grow(-10.0), 12.5, true, Al::C, WHITE);
-        }
-
-        // Banner toast inside window
+        // Banner toast inside window (smooth slide-in + fade-out)
         if let Some((ref msg, t, bad)) = self.banner.clone() {
-            if t.elapsed() < Duration::from_secs(4) {
+            let el = t.elapsed().as_secs_f32();
+            if el < 3.8 {
+                let enter = self.mo.to(("banner_in", msg.as_str()), 0.0, 1.0, 16.0);
+                let leave = if el > 3.45 { ((3.8 - el) / 0.35).clamp(0.0, 1.0) } else { 1.0 };
+                let alpha = (enter * leave).clamp(0.0, 1.0);
+                if el > 3.4 {
+                    self.mo.busy = true;
+                }
+                let slide = (1.0 - enter) * 12.0 + (1.0 - leave) * 8.0;
                 let tw = (c.measure(msg, 12.5, false) + 32.0).clamp(160.0, 460.0);
-                let bx = r(main.x + (main.w - tw) * 0.5, self.h - 60.0, tw, 34.0);
+                let bx = r(main.x + (main.w - tw) * 0.5, self.h - 60.0 + slide, tw, 34.0);
+                c.set_alpha(alpha);
                 c.shadow(bx, 10.0, 12.0, 0.55);
                 c.fill(bx, 10.0, if bad { C(0x321413, 0.98) } else { C(0x1b1b1b, 0.98) });
-                c.ring(bx.grow(-0.5), 9.5, if bad { C(RED.0, 0.6) } else { wa(0.20) }, 1.0);
+                c.ring(bx.grow(-0.5), 9.5, if bad { C(RED.0, 0.6) } else { wa(0.22) }, 1.0);
                 c.text(msg, bx, 12.5, false, Al::C, if bad { RED } else { TEXT });
+                c.set_alpha(1.0);
             } else {
                 self.banner = None;
             }
         }
 
-        // Delete confirmation dialog
+        // Delete confirmation dialog (smooth backdrop fade + gentle lift)
         if let Some(ref paths) = self.confirm_delete.clone() {
+            let pop = self.mo.to("del_dlg", 0.0, 1.0, 15.0);
             let all = r(0.0, 0.0, self.w, self.h);
-            c.fill(all, 0.0, C(0x000000, 0.55));
+            c.fill(all, 0.0, C(0x000000, 0.55 * pop));
             let _ = self.hit_ex(all, Action::CancelDelete, CursorIcon::Default, None);
-            let dlg = r((self.w - 360.0) * 0.5, (self.h - 160.0) * 0.5, 360.0, 160.0);
+            let dlg = r((self.w - 360.0) * 0.5, (self.h - 156.0) * 0.5 + (1.0 - pop) * 10.0, 360.0, 156.0);
+            c.set_alpha(0.25 + 0.75 * pop);
             c.shadow(dlg, 14.0, 20.0, 0.7);
             c.fill(dlg, 14.0, C(0x161616, 1.0));
-            c.ring(dlg.grow(-0.5), 13.5, wa(0.18), 1.0);
+            c.ring(dlg.grow(-0.5), 13.5, wa(0.20), 1.0);
             let title = if paths.len() == 1 {
                 "Move clip to Trash?".into()
             } else {
@@ -1454,10 +1968,11 @@ impl UiState {
             };
             let _ = self.hit_ex(dlg, Action::Nop, CursorIcon::Default, None);
             c.text(&title, r(dlg.x + 20.0, dlg.y + 20.0, dlg.w - 40.0, 24.0), 15.0, true, Al::L, TEXT);
-            c.text("Press Ctrl+Z afterwards to restore.", r(dlg.x + 20.0, dlg.y + 50.0, dlg.w - 40.0, 20.0), 12.5, false, Al::L, SUB);
+            c.text("Undo anytime with Ctrl+Z.", r(dlg.x + 20.0, dlg.y + 48.0, dlg.w - 40.0, 20.0), 12.5, false, Al::L, SUB);
             let by = dlg.bottom() - 20.0 - CTL;
             self.btn(c, r(dlg.right() - 216.0, by, 94.0, CTL), "Cancel", None, false, false, Action::CancelDelete);
             self.btn(c, r(dlg.right() - 114.0, by, 94.0, CTL), "Delete", Some(icons::TRASH), false, true, Action::ConfirmDelete);
+            c.set_alpha(1.0);
         }
 
         // Update active hover cursor + render floating tooltip for hovered controls
@@ -1466,24 +1981,28 @@ impl UiState {
             self.cursor = hit.cursor;
             if self.dragging.is_none() && self.confirm_delete.is_none() {
                 if let Some(tip) = hit.tip {
+                    let tf = self.mo.to(("tip_in", tip), 0.0, 1.0, 11.0);
                     let (text, keys) = tip.split_once('\t').unwrap_or((tip, ""));
                     let (size, th) = if hit.side { (13.0, 34.0) } else { (11.5, 26.0) };
                     let nw = c.measure(text, size, hit.side).ceil() + 1.0;
                     let kw = if keys.is_empty() { 0.0 } else { c.measure(keys, size - 1.0, false).ceil() + 11.0 };
                     let tw = (nw + kw + if hit.side { 24.0 } else { 18.0 }).min(self.w - 20.0);
                     let tr = if hit.side {
-                        r(hit.rect.right() + 6.0, hit.rect.y + (hit.rect.h - th) * 0.5, tw, th)
+                        r(hit.rect.right() + 6.0 - 4.0 * (1.0 - tf), hit.rect.y + (hit.rect.h - th) * 0.5, tw, th)
                     } else {
                         let tx = (hit.rect.x + (hit.rect.w - tw) * 0.5).clamp(10.0, (self.w - tw - 10.0).max(10.0));
                         let below = hit.rect.bottom() + th + 10.0 < self.h;
-                        r(tx, if below { hit.rect.bottom() + 6.0 } else { (hit.rect.y - th - 6.0).max(6.0) }, tw, th)
+                        let ty = if below { hit.rect.bottom() + 6.0 - 3.0 * (1.0 - tf) } else { (hit.rect.y - th - 6.0 + 3.0 * (1.0 - tf)).max(6.0) };
+                        r(tx, ty, tw, th)
                     };
+                    c.set_alpha(tf);
                     c.shadow(tr, 8.0, 10.0, 0.6);
                     c.fill(tr, 7.0, C(0x222222, 1.0));
-                    c.ring(tr.grow(-0.5), 6.5, wa(0.20), 1.0);
+                    c.ring(tr.grow(-0.5), 6.5, wa(0.22), 1.0);
                     let x = tr.x + (tr.w - nw - kw) * 0.5;
                     c.text(text, r(x, tr.y, nw, th), size, hit.side, Al::L, TEXT);
                     c.text(keys, r(x + nw + 10.0, tr.y, kw, th), size - 1.0, false, Al::L, SUB);
+                    c.set_alpha(1.0);
                 }
             }
         } else {
@@ -1509,20 +2028,23 @@ impl UiState {
 
         // Search box
         let sb = r(area.x + pad, top_y, 260.0, 32.0);
-        let _hov = self.hit(sb, Action::SearchBox);
+        let shov = self.hit(sb, Action::SearchBox);
+        let sh = self.mo.on("search_hov", shov, 12.0);
         c.sunk(sb, 8.0);
         if self.search_focus {
-            c.ring(sb.grow(-0.5), 7.5, wa(0.35), 1.0);
+            c.ring(sb.grow(-0.5), 7.5, wa(0.45), 1.0);
+        } else if sh > 0.04 {
+            c.ring(sb.grow(-0.5), 7.5, wa(0.18 * sh), 1.0);
         }
-        c.icon(icons::SEARCH, r(sb.x + 8.0, sb.y, 18.0, sb.h), 15.0, SUB);
-        let stxt = if self.search.is_empty() { "Search clips (Ctrl+F)" } else { &self.search };
+        c.icon(icons::SEARCH, r(sb.x + 8.0, sb.y, 18.0, sb.h), 15.0, mix(SUB, WHITE, if self.search_focus { 1.0 } else { sh * 0.6 }));
+        let stxt = if self.search.is_empty() { "Search clips..." } else { &self.search };
         c.text(stxt, r(sb.x + 30.0, sb.y, sb.w - 38.0, sb.h), 12.5, false, Al::L, if self.search.is_empty() { DIM } else { TEXT });
 
         // Favorites toggle + Sort dropdown + Multi-select controls
         let fw = self.btn_w(c, "Favorites", true);
         self.btn(c, r(sb.right() + 8.0, top_y, fw, CTL), "Favorites", Some(icons::STAR), self.fav_only, false, Action::ToggleFavFilter);
         let sort_name = SORTS.get(self.settings.sort as usize).map_or("Newest", |s| s.1);
-        self.select(c, r(sb.right() + 16.0 + fw, top_y, 116.0, CTL), Menu::Sort, None, sort_name, Some("Sort the clips"));
+        self.select(c, r(sb.right() + 16.0 + fw, top_y, 116.0, CTL), Menu::Sort, None, sort_name, Some("Sort clips"));
 
         if !self.selected.is_empty() {
             let sel_paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
@@ -1533,8 +2055,8 @@ impl UiState {
             self.btn(c, r(sx - 72.0, top_y, 64.0, CTL), "None", None, false, false, Action::SelectNone);
             self.btn(c, r(sx - 144.0, top_y, 64.0, CTL), "All", None, false, false, Action::SelectAll);
         } else if self.undo.is_some() {
-            let uw = self.btn_w(c, "Undo (Ctrl+Z)", true);
-            self.btn(c, r(area.right() - pad - uw, top_y, uw, CTL), "Undo (Ctrl+Z)", Some(icons::ARROW_BACK_UP), false, false, Action::UndoDelete);
+            let uw = self.btn_w(c, "Undo", true);
+            self.btn_tip(c, r(area.right() - pad - uw, top_y, uw, CTL), "Undo", Some(icons::ARROW_BACK_UP), false, false, Action::UndoDelete, Some("Restore deleted clips\tCtrl+Z"));
         }
 
         // Game filter pills (cached on rescan)
@@ -1556,7 +2078,12 @@ impl UiState {
         let grid = r(area.x + pad, grid_top, area.w - 2.0 * pad, area.bottom() - grid_top - pad);
         let vis = self.visible_indices();
         if vis.is_empty() {
-            c.text("No clips yet — press your hotkey to save an instant replay", grid, 14.0, false, Al::C, SUB);
+            let empty_msg = if !self.search.is_empty() || self.fav_only || self.game_filter.is_some() {
+                "No matching clips".to_string()
+            } else {
+                format!("No clips yet — press {} to save one", self.settings.hotkey_name())
+            };
+            c.text(&empty_msg, grid, 14.0, false, Al::C, SUB);
             return;
         }
 
@@ -1599,16 +2126,56 @@ impl UiState {
             let card = r(cx, cy, cw, ch);
             let is_sel = self.selected.contains(&clip_path);
             let hov = self.hit(card, Action::ViewClip(clip_path.clone()));
-            let h = self.mo.on(("card", idx), hov, 25.0);
-            c.fill(card, 10.0, mix(C(0x161616, 1.0), C(0x1d1d1d, 1.0), h));
-            c.ring(card.grow(-0.5), 9.5, if is_sel { WHITE } else { wa(0.08 + 0.14 * h) }, if is_sel { 1.5 } else { 1.0 });
+            let down = self.is_pressed(card) && hov;
+            let h = self.mo.on(("card", &clip_path), hov, 16.0);
+            let p = self.mo.on(("cardp", &clip_path), down, 9.0);
 
-            let tr = r(cx + 4.0, cy + 4.0, cw - 8.0, th - 4.0);
+            // Subtle arrival glow for newly auto-detected clips (fades gently over 3 seconds)
+            let new_glow = self.new_clips.get(&clip_path).map_or(0.0, |t| {
+                let age = t.elapsed().as_secs_f32();
+                if age < 3.0 {
+                    if !self.mo.still { self.mo.busy = true; }
+                    (1.0 - age / 3.0).powi(2)
+                } else {
+                    0.0
+                }
+            });
+
+            // Subtle visual lift on hover, slight press settle on click (hit rect stays stationary)
+            let lift = -2.0 * h + 1.5 * p;
+            let dcard = r(card.x, card.y + lift, card.w, card.h);
+            let card_bg = mix(mix(C(0x161616, 1.0), C(0x202020, 1.0), h), C(0x272727, 1.0), p);
+            c.fill(dcard, 10.0, card_bg);
+            let border = if is_sel {
+                WHITE
+            } else if new_glow > 0.02 {
+                mix(wa(0.08 + 0.18 * h), C(GREEN.0, 0.72), new_glow)
+            } else {
+                wa(0.08 + 0.20 * h + 0.14 * p)
+            };
+            c.ring(dcard.grow(-0.5), 9.5, border, if is_sel || new_glow > 0.2 { 1.5 } else { 1.0 });
+
+            let tr = r(dcard.x + 4.0, dcard.y + 4.0, cw - 8.0, th - 4.0);
             if let Some(img) = self.thumbs.get(&clip_path) {
-                c.image(img, tr, 7.0);
+                let th_a = self.mo.to(("thin", img.id), 0.0, 1.0, 18.0);
+                if th_a < 0.99 {
+                    c.fill(tr, 7.0, WELL);
+                    c.set_alpha(th_a);
+                    c.image(img, tr, 7.0);
+                    c.set_alpha(1.0);
+                } else {
+                    c.image(img, tr, 7.0);
+                }
             } else {
                 c.fill(tr, 7.0, WELL);
                 c.icon(icons::MOVIE, tr, 26.0, DIM);
+            }
+
+            // "NEW" pill briefly shown on auto-refreshed clips
+            if new_glow > 0.08 {
+                let nb = r(tr.x + 6.0, tr.bottom() - 22.0, 38.0, 18.0);
+                c.fill(nb, 5.0, C(GREEN.0, 0.90 * new_glow));
+                c.text("NEW", nb, 10.0, true, Al::C, C(INK.0, new_glow));
             }
 
             // Duration pill in bottom-right of thumbnail
@@ -1620,38 +2187,42 @@ impl UiState {
                 c.text(&dtxt, dr, 11.0, true, Al::C, WHITE);
             }
 
-            // Quick hover buttons on card (Favorite, Edit, Discord, Trash)
+            // Quick hover buttons on card with individual hover/press feedback & tooltips
             let is_fav = self.favorites.contains(&clip_path);
-            if hov || is_fav {
+            if h > 0.04 || is_fav {
                 let fb = r(tr.right() - 28.0, tr.y + 6.0, 22.0, 22.0);
-                let _ = self.hit(fb, Action::ToggleFav(clip_path.clone()));
-                c.fill(fb, 6.0, C(0x000000, 0.65));
+                let fhov = self.hit_ex(fb, Action::ToggleFav(clip_path.clone()), CursorIcon::Pointer, Some("Favorite"));
+                let fdown = self.is_pressed(fb) && fhov;
+                let fa = if is_fav { 1.0 } else { h };
+                c.fill(fb, 6.0, C(if fdown { 0x303030 } else if fhov { 0x222222 } else { 0x000000 }, (if fhov { 0.88 } else { 0.66 }) * fa));
+                if fhov {
+                    c.ring(fb.grow(-0.5), 5.5, wa(0.35 * fa), 1.0);
+                }
                 if is_fav {
-                    c.icon_filled(icons::STAR, fb, 13.0, WHITE);
+                    c.icon_filled(icons::STAR, fb, 13.0, C(WHITE.0, fa));
                 } else {
-                    c.icon(icons::STAR, fb, 13.0, SUB);
+                    c.icon(icons::STAR, fb, 13.0, C(if fhov { WHITE.0 } else { SUB.0 }, fa));
                 }
             }
-            if hov {
-                let eb = r(tr.x + 6.0, tr.y + 6.0, 24.0, 22.0);
-                let _ = self.hit(eb, Action::EditClip(clip_path.clone()));
-                c.fill(eb, 6.0, C(0x000000, 0.65));
-                c.icon(icons::SCISSORS, eb, 13.0, WHITE);
-
-                let db = r(tr.x + 34.0, tr.y + 6.0, 24.0, 22.0);
-                let _ = self.hit(db, Action::ShareDiscord(clip_path.clone()));
-                c.fill(db, 6.0, C(0x000000, 0.65));
-                c.icon(icons::BRAND_DISCORD, db, 13.0, WHITE);
-
-                let tb = r(tr.x + 62.0, tr.y + 6.0, 24.0, 22.0);
-                let _ = self.hit(tb, Action::DeleteClips(vec![clip_path.clone()]));
-                c.fill(tb, 6.0, C(0x000000, 0.65));
-                c.icon(icons::TRASH, tb, 13.0, RED);
-
-                let rb = r(tr.x + 90.0, tr.y + 6.0, 24.0, 22.0);
-                let _ = self.hit(rb, Action::RenameClip(clip_path.clone()));
-                c.fill(rb, 6.0, C(0x000000, 0.65));
-                c.icon(icons::PENCIL, rb, 13.0, SUB);
+            if h > 0.04 {
+                let actions: [(f32, &str, C, Action, &'static str); 4] = [
+                    (tr.x + 6.0, icons::SCISSORS, WHITE, Action::EditClip(clip_path.clone()), "Edit"),
+                    (tr.x + 34.0, icons::BRAND_DISCORD, WHITE, Action::ShareDiscord(clip_path.clone()), "Copy for Discord"),
+                    (tr.x + 62.0, icons::TRASH, RED, Action::DeleteClips(vec![clip_path.clone()]), "Delete"),
+                    (tr.x + 90.0, icons::PENCIL, SUB, Action::RenameClip(clip_path.clone()), "Rename"),
+                ];
+                for (ax, ic, col, act, tip) in actions {
+                    let ab = r(ax, tr.y + 6.0, 24.0, 22.0);
+                    let ahov = self.hit_ex(ab, act, CursorIcon::Pointer, Some(tip));
+                    let adown = self.is_pressed(ab) && ahov;
+                    let dab = if adown { r(ab.x, ab.y + 1.0, ab.w, ab.h) } else { ab };
+                    c.fill(dab, 6.0, C(if adown { 0x333333 } else if ahov { 0x242424 } else { 0x000000 }, (if ahov { 0.90 } else { 0.68 }) * h));
+                    if ahov {
+                        c.ring(dab.grow(-0.5), 5.5, wa(0.34 * h), 1.0);
+                    }
+                    let ic_col = if ahov && col == SUB { WHITE } else { col };
+                    c.icon(ic, dab, 13.0, C(ic_col.0, h));
+                }
             }
 
             let title = if let Some((ref rp, ref rtxt)) = self.renaming {
@@ -1659,9 +2230,9 @@ impl UiState {
             } else {
                 clip_name
             };
-            c.text(&title, r(cx + 10.0, cy + th + 6.0, cw - 20.0, 20.0), 13.0, true, Al::L, TEXT);
+            c.text(&title, r(dcard.x + 10.0, dcard.y + th + 6.0, cw - 20.0, 20.0), 13.0, true, Al::L, mix(TEXT, WHITE, h));
             let sub = format!("{} · {}", clip_game.as_deref().unwrap_or(games::DESKTOP), size_name(clip_bytes));
-            c.text(&sub, r(cx + 10.0, cy + th + 26.0, cw - 20.0, 18.0), 11.5, false, Al::L, SUB);
+            c.text(&sub, r(dcard.x + 10.0, dcard.y + th + 26.0, cw - 20.0, 18.0), 11.5, false, Al::L, SUB);
         }
         for p in want_thumbs {
             self.request_thumb(&p);
@@ -1676,9 +2247,9 @@ impl UiState {
             self.page = Page::Library;
             return;
         };
-        let (path, vw, vh, vfps, hw, dur, pos, playing, muted, vol, parts_present, part_gains, part_names) = (
+        let (path, vw, vh, vfps, hw, dur, pos, playing, muted, vol, parts_present, part_gains, part_names, part_codecs, track_count) = (
             pl.path.clone(), pl.w, pl.h, pl.fps, pl.hw_decoder.clone(), pl.duration, pl.pos, pl.playing, pl.muted, pl.volume,
-            pl.parts_present, pl.part_gains, pl.part_names.clone(),
+            pl.parts_present, pl.part_gains, pl.part_names.clone(), pl.part_codecs.clone(), pl.track_count,
         );
         let pad = if self.fullscreen { 0.0 } else { 16.0 };
         // Below the picture: 12 + the bar 14 + 8 + the buttons 34 + 16.
@@ -1699,28 +2270,35 @@ impl UiState {
         }
         let _ = self.hit(vid, Action::PlayPause);
 
-        // Seek bar
+        // Seek bar (reactive on hover/scrub)
         let bar_y = vid.bottom() + 12.0;
         let bar = r(area.x + 16.0, bar_y, area.w - 32.0, 14.0);
         self.track = bar;
-        let _ = self.hit(bar, Action::SeekBar);
-        c.fill(r(bar.x, bar.y + 5.0, bar.w, 4.0), 2.0, C(0x2a2a2a, 1.0));
+        let s_hov = self.hit(bar, Action::SeekBar) || self.dragging == Some(Action::SeekBar);
+        let sh = self.mo.on("seek_hov", s_hov, 12.0);
+        let bh = 4.0 + 2.0 * sh;
+        let cy_bar = bar.y + 7.0;
+        c.fill(r(bar.x, cy_bar - bh * 0.5, bar.w, bh), bh * 0.5, mix(C(0x2a2a2a, 1.0), C(0x3a3a3a, 1.0), sh));
         let frac = (pos / dur.max(0.01)) as f32;
-        c.fill(r(bar.x, bar.y + 5.0, bar.w * frac.clamp(0.0, 1.0), 4.0), 2.0, WHITE);
-        c.circle(bar.x + bar.w * frac.clamp(0.0, 1.0), bar.y + 7.0, 6.0, WHITE);
+        let sx = bar.x + bar.w * frac.clamp(0.0, 1.0);
+        c.fill(r(bar.x, cy_bar - bh * 0.5, bar.w * frac.clamp(0.0, 1.0), bh), bh * 0.5, WHITE);
+        if sh > 0.04 {
+            c.circle(sx, cy_bar, 10.0 + 2.0 * sh, wa(0.18 * sh));
+        }
+        c.circle(sx, cy_bar, 5.5 + 2.0 * sh, WHITE);
 
         // Controls row
         let cy = bar_y + 22.0;
         let mut x = area.x + 16.0;
-        self.btn_tip(c, r(x, cy, 36.0, 34.0), "", Some(icons::ARROW_LEFT), false, false, Action::Page(Page::Library), Some("Back to Library (Esc)"));
+        self.btn_tip(c, r(x, cy, 36.0, 34.0), "", Some(icons::ARROW_LEFT), false, false, Action::Page(Page::Library), Some("Back\tEsc"));
         x += 44.0;
-        self.btn_tip(c, r(x, cy, 38.0, 34.0), "", Some(if playing { icons::PLAYER_PAUSE_FILLED } else { icons::PLAYER_PLAY_FILLED }), false, true, Action::PlayPause, Some("Play / Pause (Space)"));
+        self.btn_tip(c, r(x, cy, 38.0, 34.0), "", Some(if playing { icons::PLAYER_PAUSE_FILLED } else { icons::PLAYER_PLAY_FILLED }), false, true, Action::PlayPause, Some("Play / Pause\tSpace"));
         x += 46.0;
-        self.btn_tip(c, r(x, cy, 34.0, 34.0), "", Some(icons::PLAYER_SKIP_BACK_FILLED), false, false, Action::PrevClip, Some("Previous clip (Up)"));
+        self.btn_tip(c, r(x, cy, 34.0, 34.0), "", Some(icons::PLAYER_SKIP_BACK_FILLED), false, false, Action::PrevClip, Some("Previous\tUp"));
         x += 40.0;
-        self.btn_tip(c, r(x, cy, 34.0, 34.0), "", Some(icons::PLAYER_SKIP_FORWARD_FILLED), false, false, Action::NextClip, Some("Next clip (Down)"));
+        self.btn_tip(c, r(x, cy, 34.0, 34.0), "", Some(icons::PLAYER_SKIP_FORWARD_FILLED), false, false, Action::NextClip, Some("Next\tDown"));
         x += 44.0;
-        self.btn_tip(c, r(x, cy, 34.0, 34.0), "", Some(if muted || vol < 0.01 { icons::VOLUME_OFF } else { icons::VOLUME }), muted, false, Action::ToggleMute, Some("Mute / Unmute"));
+        self.btn_tip(c, r(x, cy, 34.0, 34.0), "", Some(if muted || vol < 0.01 { icons::VOLUME_OFF } else { icons::VOLUME }), muted, false, Action::ToggleMute, Some("Mute"));
         x += 42.0;
         c.text(&format!("{} / {}", clock(pos), clock(dur)), r(x, cy, 108.0, 34.0), 12.5, false, Al::L, SUB);
         x += 112.0;
@@ -1734,27 +2312,30 @@ impl UiState {
         // Right-side actions: Favorite, Copy, Discord, Reveal, Edit (E), Delete, Fullscreen (F)
         let mut rx = area.right() - 16.0;
         rx -= 36.0;
-        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(if self.fullscreen { icons::MINIMIZE } else { icons::MAXIMIZE }), self.fullscreen, false, Action::ToggleFullscreen, Some("Toggle fullscreen (F)"));
-        rx -= 96.0;
-        self.btn_tip(c, r(rx, cy, 90.0, 34.0), "Edit (E)", Some(icons::SCISSORS), false, true, Action::EditClip(path.clone()), Some("Trim & mix audio in Editor"));
-        if parts_present.iter().filter(|&&b| b).count() >= 2 {
-            rx -= 96.0;
-            self.btn_tip(c, r(rx, cy, 90.0, 34.0), "Tracks", Some(icons::ADJUSTMENTS_HORIZONTAL), self.mixer_open, false, Action::ToggleMixer, Some("Adjust Game, Voice & Mic track volumes"));
+        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(if self.fullscreen { icons::MINIMIZE } else { icons::MAXIMIZE }), self.fullscreen, false, Action::ToggleFullscreen, Some("Fullscreen\tF"));
+        rx -= 90.0;
+        self.btn_tip(c, r(rx, cy, 84.0, 34.0), "Edit", Some(icons::SCISSORS), false, true, Action::EditClip(path.clone()), Some("Trim & mix\tE"));
+        if track_count >= 1 {
+            let tlbl = if track_count >= 2 { format!("Tracks ({track_count})") } else { "Tracks".into() };
+            let tw = self.btn_w(c, &tlbl, true);
+            let any_adj = parts_present.iter().enumerate().any(|(i, &p)| p && (part_gains[i] - 1.0).abs() > 0.02);
+            rx -= tw + 6.0;
+            self.btn_tip(c, r(rx, cy, tw, 34.0), &tlbl, Some(icons::ADJUSTMENTS_HORIZONTAL), self.mixer_open || any_adj, false, Action::ToggleMixer, Some("Audio tracks"));
         }
-        rx -= 148.0;
-        self.btn_tip(c, r(rx, cy, 142.0, 34.0), "Copy for Discord", Some(icons::BRAND_DISCORD), false, false, Action::ShareDiscord(path.clone()), Some("Compress & copy clip for Discord"));
+        rx -= 118.0;
+        self.btn_tip(c, r(rx, cy, 112.0, 34.0), "Discord", Some(icons::BRAND_DISCORD), false, false, Action::ShareDiscord(path.clone()), Some("Compress & copy for Discord"));
         rx -= 42.0;
-        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::COPY), false, false, Action::CopyClip(path.clone()), Some("Copy clip file to clipboard"));
+        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::COPY), false, false, Action::CopyClip(path.clone()), Some("Copy file"));
         rx -= 42.0;
-        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::FOLDER), false, false, Action::RevealClip(path.clone()), Some("Show clip in file manager"));
+        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::FOLDER), false, false, Action::RevealClip(path.clone()), Some("Show in folder"));
         rx -= 42.0;
         let is_fav = self.favorites.contains(&path);
-        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::STAR), is_fav, false, Action::ToggleFav(path.clone()), Some("Toggle favorite"));
+        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::STAR), is_fav, false, Action::ToggleFav(path.clone()), Some("Favorite"));
         rx -= 42.0;
-        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::TRASH), false, false, Action::DeleteClips(vec![path]), Some("Move clip to Trash (Del)"));
+        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::TRASH), false, false, Action::DeleteClips(vec![path]), Some("Delete\tDel"));
 
         if self.mixer_open {
-            self.draw_mixer_popup(c, area.right() - 16.0, bar_y - 4.0, parts_present, part_gains, &part_names);
+            self.draw_mixer_popup(c, area.right() - 16.0, bar_y - 4.0, parts_present, part_gains, &part_names, &part_codecs);
         }
     }
 
@@ -1779,60 +2360,85 @@ impl UiState {
         parts_present: [bool; crate::audio::MAX_PARTS],
         part_gains: [f32; crate::audio::MAX_PARTS],
         part_names: &[String; crate::audio::MAX_PARTS],
+        part_codecs: &[String; crate::audio::MAX_PARTS],
     ) {
-        let has_multi = parts_present.iter().filter(|&&b| b).count() >= 2;
-        let has_custom = parts_present[3..].iter().any(|&b| b)
-            || (0..3).any(|i| parts_present[i] && part_names[i] != crate::audio::PARTS[i]);
-        let row_indices: Vec<usize> = if has_custom {
-            (0..crate::audio::MAX_PARTS).filter(|&i| parts_present[i]).collect()
-        } else {
-            vec![0, 1, 2]
-        };
+        let row_indices: Vec<usize> = (0..crate::audio::MAX_PARTS).filter(|&i| parts_present[i]).collect();
+        let n_rows = row_indices.len();
 
-        let pw = 388.0;
-        let ph = 82.0 + row_indices.len() as f32 * 40.0;
-        let pop = r((anchor_right - pw).max(16.0), (anchor_bottom - ph).max(16.0), pw, ph);
+        let pw = 416.0;
+        let ph = 82.0 + n_rows.max(1) as f32 * 42.0;
+        let pop_k = self.mo.to("mix_pop", 0.0, 1.0, 14.0);
+        let pop = r((anchor_right - pw).max(16.0), (anchor_bottom - ph).max(16.0) + (1.0 - pop_k) * 8.0, pw, ph);
+        c.set_alpha(0.25 + 0.75 * pop_k);
         c.shadow(pop, 12.0, 8.0, 0.70);
         c.fill(pop, 12.0, C(0x181818, 0.98));
         c.ring(pop.grow(-0.5), 11.5, wa(0.22), 1.0);
         let _ = self.hit_ex(pop, Action::Nop, CursorIcon::Default, None);
-        c.text("Audio Track Mixer", r(pop.x + 14.0, pop.y + 10.0, 200.0, 24.0), 13.5, true, Al::L, TEXT);
-        let modified = part_gains.iter().any(|&g| (g - 1.0).abs() > 0.02);
+        let header = if n_rows == 1 {
+            "Audio Tracks (1)".to_string()
+        } else {
+            format!("Audio Tracks ({n_rows})")
+        };
+        c.text(&header, r(pop.x + 14.0, pop.y + 10.0, 240.0, 24.0), 13.5, true, Al::L, TEXT);
+        let modified = row_indices.iter().any(|&i| (part_gains[i] - 1.0).abs() > 0.02);
         if modified {
-            self.btn_tip(c, r(pop.right() - 74.0, pop.y + 8.0, 60.0, 24.0), "Reset", None, false, false, Action::ResetPartGains, Some("Reset all tracks to 100%"));
+            self.btn_tip(c, r(pop.right() - 74.0, pop.y + 8.0, 60.0, 24.0), "Reset", None, false, false, Action::ResetPartGains, Some("Reset all to 100%"));
         }
 
-        for (row_i, &i) in row_indices.iter().enumerate() {
-            let ry = pop.y + 42.0 + row_i as f32 * 40.0;
-            let present = parts_present[i];
-            let g = part_gains[i];
-            let name = part_names[i].as_str();
-            let ic = Self::track_icon_for(name);
-            let mb = r(pop.x + 14.0, ry, 28.0, 28.0);
-            let muted_ic = if g <= 0.01 { icons::VOLUME_OFF } else { ic };
-            self.btn_tip(c, mb, "", Some(muted_ic), g > 0.01 && present, false, Action::PartMute(i), Some(if g > 0.01 { "Mute track" } else { "Unmute track" }));
-            c.text(name, r(pop.x + 48.0, ry, 108.0, 28.0), 12.0, false, Al::L, if present { TEXT } else { DIM });
-            if present {
-                let sbar = r(pop.x + 160.0, ry + 7.0, 162.0, 14.0);
-                self.slider(c, sbar, (g / 2.0).clamp(0.0, 1.0), Action::PartGainSlider(i), Some("Drag to adjust track volume (0% – 200%)"));
-                let pct = format!("{}%", (g * 100.0).round() as u32);
-                c.text(&pct, r(pop.x + 328.0, ry, 46.0, 28.0), 12.0, false, Al::R, if (g - 1.0).abs() > 0.02 { WHITE } else { SUB });
-            } else {
-                c.text("Not recorded in clip", r(pop.x + 160.0, ry, 212.0, 28.0), 11.5, false, Al::L, DIM);
+        if row_indices.is_empty() {
+            c.text("No audio tracks in this clip", r(pop.x + 14.0, pop.y + 44.0, pop.w - 28.0, 28.0), 12.5, false, Al::L, DIM);
+        } else {
+            for (row_i, &i) in row_indices.iter().enumerate() {
+                let ry = pop.y + 42.0 + row_i as f32 * 42.0;
+                let g = part_gains[i];
+                let enabled = g > 0.01;
+                let name = part_names[i].as_str();
+                let codec = part_codecs[i].as_str();
+                let label = if !codec.is_empty() && name.starts_with("Track ") {
+                    format!("{name} ({codec})")
+                } else {
+                    name.to_string()
+                };
+                let ic = Self::track_icon_for(name);
+                let mb = r(pop.x + 14.0, ry + 2.0, 28.0, 28.0);
+                let muted_ic = if !enabled { icons::VOLUME_OFF } else { ic };
+                self.btn_tip(
+                    c,
+                    mb,
+                    "",
+                    Some(muted_ic),
+                    enabled,
+                    false,
+                    Action::PartMute(i),
+                    Some(if enabled { "Mute track" } else { "Unmute track" }),
+                );
+                c.text(&label, r(pop.x + 48.0, ry + 2.0, 124.0, 28.0), 12.0, enabled, Al::L, if enabled { TEXT } else { DIM });
+                let sbar = r(pop.x + 176.0, ry + 9.0, 170.0, 14.0);
+                self.slider(c, sbar, (g / 2.0).clamp(0.0, 1.0), Action::PartGainSlider(i), Some("Track volume (0–200%)"));
+                let pct = if !enabled { "Off".to_string() } else { format!("{}%", (g * 100.0).round() as u32) };
+                c.text(
+                    &pct,
+                    r(pop.x + 352.0, ry + 2.0, 50.0, 28.0),
+                    12.0,
+                    !enabled || (g - 1.0).abs() > 0.02,
+                    Al::R,
+                    if !enabled { RED } else if (g - 1.0).abs() > 0.02 { WHITE } else { SUB },
+                );
             }
         }
 
-        let foot = if has_multi {
-            "Preview updates live. Save or Copy for Discord to export this mix."
+        let foot = if n_rows >= 1 {
+            "Changes preview live and apply on Save or Discord export."
         } else {
-            "Configure separate audio tracks in Settings to mix tracks independently."
+            "No audio streams found."
         };
         c.text(foot, r(pop.x + 14.0, pop.bottom() - 28.0, pop.w - 28.0, 20.0), 11.0, false, Al::L, SUB);
+        c.set_alpha(1.0);
     }
 
     fn track_spec_display(&self, spec: &str) -> (String, &'static str) {
         if spec.is_empty() {
-            ("Same as system (All Desktop)".into(), icons::VOLUME)
+            ("System default (All Desktop)".into(), icons::VOLUME)
         } else if spec == "auto:voice" {
             ("Voice Chat (Auto)".into(), icons::HEADSET)
         } else if let Some(dev) = spec.strip_prefix("mic:") {
@@ -1855,9 +2461,9 @@ impl UiState {
             self.page = Page::Library;
             return;
         };
-        let (path, vw, vh, vfps, hw, dur, pos, playing, gain, parts_present, part_gains, part_names) = (
+        let (path, vw, vh, vfps, hw, dur, pos, playing, gain, parts_present, part_gains, part_names, part_codecs, track_count) = (
             pl.path.clone(), pl.w, pl.h, pl.fps, pl.hw_decoder.clone(), pl.duration, pl.pos, pl.playing, pl.gain,
-            pl.parts_present, pl.part_gains, pl.part_names.clone(),
+            pl.parts_present, pl.part_gains, pl.part_names.clone(), pl.part_codecs.clone(), pl.track_count,
         );
 
         let side_w = if self.settings.column { 240.0 } else { 0.0 };
@@ -1866,15 +2472,24 @@ impl UiState {
             c.fill(side, 10.0, WELL);
             c.text("Clips", r(side.x + 12.0, side.y + 10.0, side.w - 24.0, 22.0), 13.0, true, Al::L, SUB);
             let mut y = side.y + 38.0;
-            for cl in self.clips.clone().into_iter().take(18) {
+            for (idx, cl) in self.clips.clone().into_iter().take(18).enumerate() {
                 if y + 32.0 > side.bottom() { break; }
                 let row = r(side.x + 6.0, y, side.w - 12.0, 30.0);
                 let active = cl.path == path;
                 let hov = self.hit(row, Action::EditClip(cl.path.clone()));
-                if active || hov {
-                    c.fill(row, 6.0, if active { C(0x242424, 1.0) } else { C(HOVER, 1.0) });
+                let down = self.is_pressed(row) && hov;
+                let rh = self.mo.on(("ed_row", idx), hov, 12.0);
+                if active || rh > 0.02 {
+                    let bg = if active {
+                        mix(C(0x262626, 1.0), C(0x303030, 1.0), rh)
+                    } else if down {
+                        C(0x2c2c2c, 1.0)
+                    } else {
+                        C(0x1f1f1f, rh)
+                    };
+                    c.fill(row, 6.0, bg);
                 }
-                c.text(&cl.name(), r(row.x + 8.0, row.y, row.w - 16.0, row.h), 12.0, active, Al::L, if active { WHITE } else { SUB });
+                c.text(&cl.name(), r(row.x + 8.0, row.y, row.w - 16.0, row.h), 12.0, active, Al::L, if active { WHITE } else { mix(SUB, WHITE, rh) });
                 y += 34.0;
             }
         }
@@ -1901,29 +2516,32 @@ impl UiState {
         // Editor toolbar row
         let ty = vid.bottom() + 12.0;
         let mut x = ex;
-        self.btn_tip(c, r(x, ty, 34.0, 32.0), "", Some(if self.settings.column { icons::LAYOUT_SIDEBAR_LEFT_COLLAPSE } else { icons::LAYOUT_SIDEBAR_LEFT_EXPAND }), false, false, Action::ToggleSidebar, Some("Toggle clip sidebar"));
+        self.btn_tip(c, r(x, ty, 34.0, 32.0), "", Some(if self.settings.column { icons::LAYOUT_SIDEBAR_LEFT_COLLAPSE } else { icons::LAYOUT_SIDEBAR_LEFT_EXPAND }), false, false, Action::ToggleSidebar, Some("Toggle clip list"));
         x += 40.0;
-        self.btn_tip(c, r(x, ty, 36.0, 32.0), "", Some(if playing { icons::PLAYER_PAUSE_FILLED } else { icons::PLAYER_PLAY_FILLED }), false, true, Action::PlayPause, Some("Play / Pause (Space)"));
+        self.btn_tip(c, r(x, ty, 36.0, 32.0), "", Some(if playing { icons::PLAYER_PAUSE_FILLED } else { icons::PLAYER_PLAY_FILLED }), false, true, Action::PlayPause, Some("Play / Pause\tSpace"));
         x += 42.0;
-        self.btn_tip(c, r(x, ty, 34.0, 32.0), "-1f", None, false, false, Action::StepFrame(-1), Some("Previous frame (,)"));
+        self.btn_tip(c, r(x, ty, 34.0, 32.0), "-1f", None, false, false, Action::StepFrame(-1), Some("Previous frame\t,"));
         x += 38.0;
-        self.btn_tip(c, r(x, ty, 34.0, 32.0), "+1f", None, false, false, Action::StepFrame(1), Some("Next frame (.)"));
+        self.btn_tip(c, r(x, ty, 34.0, 32.0), "+1f", None, false, false, Action::StepFrame(1), Some("Next frame\t."));
         x += 42.0;
         c.text(
-            &format!("{}  ({} – {}, {:.1}s)  ·  {}×{} {:.0}fps {}", clock(pos), clock(self.trim_a), clock(self.trim_b), (self.trim_b - self.trim_a).max(0.0), vw, vh, vfps.round(), hw),
-            r(x, ty, (ew - 480.0 - (x - ex)).max(160.0), 32.0), 12.0, false, Al::L, SUB,
+            &format!("{}  ({}–{}, {:.1}s)  ·  {}×{} {:.0}fps {}", clock(pos), clock(self.trim_a), clock(self.trim_b), (self.trim_b - self.trim_a).max(0.0), vw, vh, vfps.round(), hw),
+            r(x, ty, (ew - 450.0 - (x - ex)).max(160.0), 32.0), 12.0, false, Al::L, SUB,
         );
 
-        // Right-side editor actions: Audio Mixer, Copy for Discord, Save New, Overwrite (Ctrl+S)
+        // Right-side editor actions: Audio Mixer, Discord, Overwrite, Save New (Ctrl+S)
         let mut rx = ex + ew;
         rx -= 104.0;
-        self.btn(c, r(rx, ty, 104.0, 32.0), "Save new", Some(icons::SCISSORS), false, true, Action::CutSaveNew);
+        self.btn_tip(c, r(rx, ty, 104.0, 32.0), "Save new", Some(icons::SCISSORS), false, true, Action::CutSaveNew, Some("Save trimmed copy\tCtrl+S"));
         rx -= 102.0;
-        self.btn(c, r(rx, ty, 96.0, 32.0), "Overwrite", None, false, false, Action::CutOverwrite);
-        rx -= 148.0;
-        self.btn(c, r(rx, ty, 142.0, 32.0), "Copy for Discord", Some(icons::BRAND_DISCORD), false, false, Action::ShareDiscord(path.clone()));
-        rx -= 96.0;
-        self.btn(c, r(rx, ty, 90.0, 32.0), "Tracks", Some(icons::ADJUSTMENTS_HORIZONTAL), self.mixer_open, false, Action::ToggleMixer);
+        self.btn_tip(c, r(rx, ty, 96.0, 32.0), "Overwrite", None, false, false, Action::CutOverwrite, Some("Replace original clip"));
+        rx -= 118.0;
+        self.btn_tip(c, r(rx, ty, 112.0, 32.0), "Discord", Some(icons::BRAND_DISCORD), false, false, Action::ShareDiscord(path.clone()), Some("Compress & copy for Discord"));
+        let tlbl = if track_count >= 2 { format!("Tracks ({track_count})") } else { "Tracks".into() };
+        let tw = self.btn_w(c, &tlbl, true);
+        let any_adj = parts_present.iter().enumerate().any(|(i, &p)| p && (part_gains[i] - 1.0).abs() > 0.02);
+        rx -= tw + 6.0;
+        self.btn_tip(c, r(rx, ty, tw, 32.0), &tlbl, Some(icons::ADJUSTMENTS_HORIZONTAL), self.mixer_open || any_adj, false, Action::ToggleMixer, Some("Audio tracks"));
 
         // 12-frame Timeline Strip + Audio Waveform + Master Gain Line + Draggable A/B Handles
         let tl = r(ex, ty + 44.0, ew, 88.0);
@@ -1966,33 +2584,23 @@ impl UiState {
 
         let ha = r(ax - 7.0, tl.y, 14.0, tl.h);
         let hb = r(bx - 7.0, tl.y, 14.0, tl.h);
-        c.fill(r(ax - 4.0, tl.y + 18.0, 8.0, tl.h - 36.0), 4.0, WHITE);
-        c.fill(r(bx - 4.0, tl.y + 18.0, 8.0, tl.h - 36.0), 4.0, WHITE);
-        let _ = self.hit(ha, Action::DragTrimA);
-        let _ = self.hit(hb, Action::DragTrimB);
+        let ha_hov = self.hit(ha, Action::DragTrimA) || self.dragging == Some(Action::DragTrimA);
+        let hb_hov = self.hit(hb, Action::DragTrimB) || self.dragging == Some(Action::DragTrimB);
+        let ah = self.mo.on("trim_a_h", ha_hov, 12.0);
+        let bh = self.mo.on("trim_b_h", hb_hov, 12.0);
+        let aw = 8.0 + 3.0 * ah;
+        let bw = 8.0 + 3.0 * bh;
+        c.fill(r(ax - aw * 0.5, tl.y + 16.0 - 4.0 * ah, aw, tl.h - 32.0 + 8.0 * ah), aw * 0.5, WHITE);
+        c.fill(r(bx - bw * 0.5, tl.y + 16.0 - 4.0 * bh, bw, tl.h - 32.0 + 8.0 * bh), bw * 0.5, WHITE);
 
         // Playhead
         let px = tl.x + (pos / dur.max(0.01)) as f32 * tl.w;
         c.line(px, tl.y - 4.0, px, tl.bottom() + 4.0, RED, 2.0);
         let _ = self.hit(r(tl.x, tl.y, tl.w, 54.0), Action::SeekBar);
 
-        // Snip crop animation overlay
-        if let Some(ref mut sn) = self.snip {
-            sn.t += self.mo.step().max(0.016);
-            if sn.t > 1.1 {
-                self.snip = None;
-            } else {
-                let k = ((sn.t - 0.5) / 0.42).clamp(0.0, 1.0);
-                let a2 = sn.a * (1.0 - k);
-                let b2 = sn.b + (1.0 - sn.b) * k;
-                c.pixels(&sn.px, sn.w, sn.h, r(tl.x + a2 * tl.w, tl.y, (b2 - a2) * tl.w, tl.h));
-                self.mo.busy = true;
-            }
-        }
-
         // Multi-Track Audio Mixer Popup
         if self.mixer_open {
-            self.draw_mixer_popup(c, ex + ew, ty - 12.0, parts_present, part_gains, &part_names);
+            self.draw_mixer_popup(c, ex + ew, ty - 12.0, parts_present, part_gains, &part_names, &part_codecs);
         }
     }
 
@@ -2030,12 +2638,17 @@ impl UiState {
             }
             Action::PartGainSlider(i) => {
                 if let Some(ref mut pl) = self.player {
-                    pl.part_gains[*i] = ((frac as f32 * 2.0) * 20.0).round() / 20.0;
+                    let g = ((frac as f32 * 2.0) * 20.0).round() / 20.0;
+                    pl.part_gains[*i] = g;
+                    if g > 0.01 {
+                        pl.saved_part_gains[*i] = g;
+                    }
                     pl.sync_audio(None);
                 }
             }
             Action::QualitySlider => {
                 self.settings.quality = ((frac * 99.0).round() as u32 + 1).clamp(1, 100);
+                self.settings.remember_custom_preset();
             }
             Action::MicVolSlider => {
                 self.settings.mic_volume = ((frac * 200.0).round() as u32).clamp(0, 200);
@@ -2059,6 +2672,11 @@ impl UiState {
                 let vfrac = ((my - b.y) / b.h.max(1.0)).clamp(0.0, 1.0);
                 self.set_scroll = vfrac * self.set_max_scroll;
                 self.set_scroll_target = self.set_scroll;
+            }
+            Action::ScrollBarCompress => {
+                let vfrac = ((my - b.y) / b.h.max(1.0)).clamp(0.0, 1.0);
+                self.compress_scroll = vfrac * self.compress_max_scroll;
+                self.compress_scroll_target = self.compress_scroll;
             }
             _ => {}
         }
@@ -2203,6 +2821,7 @@ impl UiState {
                 (true, "2") => self.execute(Action::Page(Page::Editor), canvas),
                 (true, "3") => self.execute(Action::Page(Page::Settings), canvas),
                 (true, "4") => self.execute(Action::Page(Page::Values), canvas),
+                (true, "5") => self.execute(Action::Page(Page::Compress), canvas),
                 (true, "+") | (true, "=") => {
                     let cur = if self.settings.ui_scale == 0 { (self.effective_scale() / self.os_scale * 100.0).round() as u32 } else { self.settings.ui_scale };
                     let next = (cur / 25 * 25 + 25).min(250);
@@ -2235,6 +2854,12 @@ impl UiState {
             },
             _ => {}
         }
+    }
+}
+
+impl Drop for UiState {
+    fn drop(&mut self) {
+        self.watch_quit.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -2401,10 +3026,11 @@ impl ApplicationHandler for UiApp {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
-                // If an export is in progress, hide instead of killing the export mid-write
-                if self.state.exporting.is_some() {
+                // If an export or batch compression is in progress, hide instead of killing mid-write
+                if self.state.exporting.is_some() || self.state.compress_running {
                     if let Some(ref w) = self.window { w.set_visible(false); }
                 } else {
+                    self.state.stop_paste_queue();
                     event_loop.exit();
                 }
             }
@@ -2433,6 +3059,12 @@ impl ApplicationHandler for UiApp {
                 self.state.os_scale = scale_factor as f32;
                 self.state.scale_dirty = true;
                 if let Some(ref w) = self.window { w.request_redraw(); }
+            }
+            WindowEvent::Focused(focused) => {
+                self.state.window_focused = focused;
+                if focused {
+                    self.state.poke_watcher();
+                }
             }
             WindowEvent::ModifiersChanged(m) => self.state.mods = m.state(),
             WindowEvent::CursorLeft { .. } => {
@@ -2477,6 +3109,9 @@ impl ApplicationHandler for UiApp {
                     }
                     Page::Settings | Page::Values => {
                         self.state.set_scroll_target = (self.state.set_scroll_target + dy).clamp(0.0, self.state.set_max_scroll);
+                    }
+                    Page::Compress => {
+                        self.state.compress_scroll_target = (self.state.compress_scroll_target + dy).clamp(0.0, self.state.compress_max_scroll);
                     }
                     _ => {}
                 } }
@@ -2527,11 +3162,12 @@ impl ApplicationHandler for UiApp {
                                                             | Action::KeyLengthSlider(_)
                                     | Action::ScrollBarLib
                                     | Action::ScrollBarSet
+                                    | Action::ScrollBarCompress
                             ) {
                                 if matches!(act, Action::PartGainSlider(_) | Action::QualitySlider | Action::MicVolSlider | Action::KeyLengthSlider(_)) {
                                     // Convert padded hit rect back to visual bar bounds
                                     self.state.drag_bar = r(rect.x + 6.0, rect.y + 6.0, (rect.w - 12.0).max(1.0), (rect.h - 12.0).max(1.0));
-                                } else if matches!(act, Action::ScrollBarLib | Action::ScrollBarSet) {
+                                } else if matches!(act, Action::ScrollBarLib | Action::ScrollBarSet | Action::ScrollBarCompress) {
                                     self.state.drag_bar = rect;
                                 } else {
                                     self.state.drag_bar = self.state.track;
@@ -2637,7 +3273,7 @@ impl ApplicationHandler for UiApp {
                 redraw = true;
             }
         }
-        if self.state.mo.busy || self.state.dust.is_some() || self.state.snip.is_some() || self.state.scale_dirty {
+        if self.state.mo.busy || self.state.scale_dirty {
             redraw = true;
         }
         let min_gap_us = if video_playing { 1_000 } else { 4_000 };
@@ -2750,7 +3386,74 @@ pub fn shots(out_dir: &Path, clips_dir: &Path) {
     st.menu = None;
     st.settings.audio_tracks = 0;
 
-    // 5. Values
+    // 5. Compress page (selection view & active batch progress view)
+    st.page = Page::Compress;
+    if let Some(first) = st.clips.first() {
+        st.compress_selected.insert(first.path.clone());
+    }
+    st.draw(&mut canvas);
+    let _ = canvas.save_png(&out_dir.join("compress.png"));
+    st.compress_selected.clear();
+
+    // 5a. Compress batch progress + 1-by-1 Discord sharing view
+    st.compress_jobs = vec![
+        CompressJob {
+            src: PathBuf::from("/tmp/raw1.mp4"),
+            name: "Counter-Strike 2 2026-12-29 21-10-04".into(),
+            kind: media::ClipKind::Raw,
+            src_bytes: 34_500_000,
+            dur: Some(30.0),
+            status: JobStatus::Done { out: PathBuf::from("/tmp/Compressed/raw1.mp4"), bytes: 8_900_000, copied: true },
+        },
+        CompressJob {
+            src: PathBuf::from("/tmp/cut1.mp4"),
+            name: "Valorant Ace (cut)".into(),
+            kind: media::ClipKind::Cut,
+            src_bytes: 19_200_000,
+            dur: Some(14.0),
+            status: JobStatus::Running { frac: 0.64, speed_x: 3.2, eta_s: Some(4) },
+        },
+        CompressJob {
+            src: PathBuf::from("/tmp/raw2.mp4"),
+            name: "Apex Legends Clutch".into(),
+            kind: media::ClipKind::Raw,
+            src_bytes: 42_100_000,
+            dur: Some(45.0),
+            status: JobStatus::Pending,
+        },
+    ];
+    st.compress_running = true;
+    st.compress_started = Some(Instant::now() - Duration::from_secs(9));
+    st.draw(&mut canvas);
+    let _ = canvas.save_png(&out_dir.join("compress-running.png"));
+    st.compress_running = false;
+    st.compress_jobs[1].status = JobStatus::Done { out: PathBuf::from("/tmp/Compressed/cut1.mp4"), bytes: 7_400_000, copied: false };
+    st.compress_jobs[2].status = JobStatus::Done { out: PathBuf::from("/tmp/Compressed/raw2.mp4"), bytes: 9_600_000, copied: false };
+    st.paste_queue = vec![
+        PathBuf::from("/tmp/Compressed/raw1.mp4"),
+        PathBuf::from("/tmp/Compressed/cut1.mp4"),
+        PathBuf::from("/tmp/Compressed/raw2.mp4"),
+    ];
+    st.paste_idx = 0;
+    st.paste_active = true;
+    st.paste_auto = true;
+    st.draw(&mut canvas);
+    let _ = canvas.save_png(&out_dir.join("compress-done.png"));
+    st.paste_active = false;
+    st.compress_jobs.clear();
+
+    // 4c. General settings with live update download progress bar
+    st.page = Page::Settings;
+    st.section = Section::General;
+    st.update_state = update::State::Loading(
+        "0.4.0".into(),
+        update::Progress { frac: 0.64, downloaded: 14_200_000, total: 22_100_000, speed_bps: 8_400_000.0, stage: "Downloading" },
+    );
+    st.draw(&mut canvas);
+    let _ = canvas.save_png(&out_dir.join("settings-updating.png"));
+    st.update_state = update::State::Unknown;
+
+    // 5b. Values
     st.page = Page::Values;
     st.draw(&mut canvas);
     let _ = canvas.save_png(&out_dir.join("values.png"));
@@ -2793,7 +3496,11 @@ mod tests {
             for (sidebar, wide) in [(true, true), (true, false), (false, false)] {
                 (st.settings.sidebar, st.settings.sidebar_wide) = (sidebar, wide);
                 st.settings.audio_tracks = if wide { 6 } else { 0 };
-                for (page, sec) in SECTIONS.iter().map(|s| (Page::Settings, s.0)).chain([(Page::Library, Section::General), (Page::Values, Section::General)]) {
+                for (page, sec) in SECTIONS
+                    .iter()
+                    .map(|s| (Page::Settings, s.0))
+                    .chain([(Page::Library, Section::General), (Page::Compress, Section::General), (Page::Values, Section::General)])
+                {
                     (st.page, st.section) = (page, sec);
                     st.draw(&mut c);
                     let main = st.main_area();
@@ -2936,6 +3643,7 @@ mod tests {
                 bytes: 28_000_000 + i as u64 * 123_456,
                 len: Some(30.0),
                 game: Some(format!("Game {}", i % 4)),
+                kind: media::ClipKind::Raw,
             });
             st.thumbs.insert(p, Img::new(360, 150, px.clone()));
         }
@@ -2961,6 +3669,177 @@ mod tests {
         // In debug builds just verify it runs; in release builds enforce >60 Hz (<16.6 ms/frame)
         if !cfg!(debug_assertions) {
             assert!(ms_per_frame < 16.0, "Library scroll too slow: {ms_per_frame:.2} ms/frame ({fps:.1} Hz)");
+        }
+    }
+
+    #[test]
+    fn custom_preset_remembers_and_toggles() {
+        let mut st = UiState::new(false, true);
+        st.settings = Settings { unread: true, ..Default::default() };
+        let c = Canvas::new(1280, 773, 1.0);
+
+        // Start on High built-in preset (0, 60, 70)
+        assert!(st.settings.is_builtin_preset());
+        assert_eq!(st.settings.custom_preset, None);
+
+        // Customize height, fps, quality -> automatically saved into custom_preset
+        st.execute(Action::SetHeight(1440), &c);
+        st.execute(Action::SetFps(144), &c);
+        st.set_field(Field::Quality, "85").unwrap();
+        assert!(!st.settings.is_builtin_preset());
+        assert_eq!(st.settings.custom_preset, Some((1440, 144, 85)));
+
+        // Switch to Light built-in preset -> custom_preset is preserved!
+        st.execute(Action::Preset(0), &c);
+        assert_eq!((st.settings.height, st.settings.fps, st.settings.quality), (720, 30, 60));
+        assert!(st.settings.is_builtin_preset());
+        assert_eq!(st.settings.custom_preset, Some((1440, 144, 85)));
+
+        // Click Custom -> restores (1440, 144, 85)!
+        st.execute(Action::CustomPreset, &c);
+        assert_eq!((st.settings.height, st.settings.fps, st.settings.quality), (1440, 144, 85));
+        assert!(!st.settings.is_builtin_preset());
+    }
+
+    #[test]
+    fn compress_batch_layout_fits() {
+        let mut st = UiState::new(false, true);
+        st.settings = Settings { unread: true, ..Default::default() };
+        st.page = Page::Compress;
+        st.clips = vec![
+            Clip { path: PathBuf::from("/tmp/a.mp4"), time: std::time::SystemTime::UNIX_EPOCH, bytes: 30_000_000, len: Some(30.0), game: Some("CS2".into()), kind: media::ClipKind::Raw },
+            Clip { path: PathBuf::from("/tmp/b (cut).mp4"), time: std::time::SystemTime::UNIX_EPOCH, bytes: 8_000_000, len: Some(12.0), game: Some("CS2".into()), kind: media::ClipKind::Cut },
+        ];
+        st.compress_selected.insert(PathBuf::from("/tmp/a.mp4"));
+
+        let check = |st: &mut UiState, tag: &str| {
+            for (w, h, k) in [(880, 560, 1.0), (1280, 773, 1.0), (3440, 1440, 1.5)] {
+                let mut c = Canvas::new(w, h, k);
+                st.resize(w, h, k);
+                st.draw(&mut c);
+                let main = st.main_area();
+                let hits: Vec<R> = st.hits.iter().filter(|x| x.rect.x > 0.0 && x.rect.h > 0.0).map(|x| x.rect).collect();
+                for (i, a) in hits.iter().enumerate() {
+                    assert!(a.x >= main.x - 0.5 && a.right() <= main.right() + 0.5, "{tag} {w}x{h}: {a:?} outside {main:?}");
+                    for b in &hits[..i] {
+                        let apart = a.right() <= b.x + 0.5 || b.right() <= a.x + 0.5 || a.bottom() <= b.y + 0.5 || b.bottom() <= a.y + 0.5;
+                        assert!(apart, "{tag} {w}x{h}: {a:?} overlaps {b:?}");
+                    }
+                }
+            }
+        };
+
+        check(&mut st, "selection");
+
+        st.compress_jobs = vec![
+            CompressJob { src: PathBuf::from("/tmp/a.mp4"), name: "a".into(), kind: media::ClipKind::Raw, src_bytes: 30_000_000, dur: Some(30.0), status: JobStatus::Done { out: PathBuf::from("/tmp/c/a.mp4"), bytes: 8_500_000, copied: true } },
+            CompressJob { src: PathBuf::from("/tmp/b.mp4"), name: "b".into(), kind: media::ClipKind::Cut, src_bytes: 18_000_000, dur: Some(15.0), status: JobStatus::Done { out: PathBuf::from("/tmp/c/b.mp4"), bytes: 7_100_000, copied: false } },
+        ];
+        st.paste_queue = vec![PathBuf::from("/tmp/c/a.mp4"), PathBuf::from("/tmp/c/b.mp4")];
+        st.paste_active = true;
+        st.paste_auto = true;
+        check(&mut st, "batch-done-paste");
+    }
+
+    #[test]
+    fn library_auto_refresh_detects_new_and_removed_clips() {
+        let dir = std::env::temp_dir().join(format!("quantize-autorefresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let comp = dir.join("Compressed");
+
+        let fp0 = media::library_fingerprint(&dir, &dir, &comp);
+        let clip_a = dir.join("TestGame 2026-12-29 22-00-00.mp4");
+        std::fs::write(&clip_a, b"dummy mp4 bytes").unwrap();
+        let fp1 = media::library_fingerprint(&dir, &dir, &comp);
+        assert_ne!(fp0, fp1, "fingerprint must change when a clip is saved");
+
+        let mut st = UiState::new(false, true);
+        st.settings = Settings { unread: true, folder: dir.clone(), ..Default::default() };
+        st.clips.clear();
+        let scanned = media::scan_library(&dir, &dir, &comp);
+        st.apply_scanned_clips(scanned, true);
+        assert_eq!(st.clips.len(), 1);
+        assert!(st.new_clips.contains_key(&clip_a), "new clip should be highlighted");
+
+        // Removing the clip updates fingerprint and prunes state cleanly
+        std::fs::remove_file(&clip_a).unwrap();
+        let fp2 = media::library_fingerprint(&dir, &dir, &comp);
+        assert_ne!(fp1, fp2);
+        let scanned2 = media::scan_library(&dir, &dir, &comp);
+        st.apply_scanned_clips(scanned2, true);
+        assert!(st.clips.is_empty());
+        assert!(!st.new_clips.contains_key(&clip_a));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn animations_run_over_60hz() {
+        let (pw, ph, sc) = (2960u32, 1240u32, 1.75f32);
+        let mut canvas = Canvas::new(pw, ph, sc);
+        let mut st = UiState::new(false, true);
+        st.mo.still = false;
+        st.mo.fixed = Some(1.0 / 120.0);
+        st.resize(pw, ph, sc);
+        st.clips.clear();
+        st.thumbs.clear();
+
+        let mut px = vec![0u8; 360 * 150 * 4];
+        for (i, ch) in px.chunks_exact_mut(4).enumerate() {
+            ch[0] = (i & 0xff) as u8;
+            ch[1] = ((i >> 3) & 0xff) as u8;
+            ch[2] = 150;
+            ch[3] = 255;
+        }
+        for i in 0..16 {
+            let p = PathBuf::from(format!("/tmp/anim-clip-{i}.mp4"));
+            st.clips.push(Clip {
+                path: p.clone(),
+                time: std::time::SystemTime::UNIX_EPOCH,
+                bytes: 25_000_000,
+                len: Some(30.0),
+                game: Some("CS2".into()),
+                kind: media::ClipKind::Raw,
+            });
+            st.thumbs.insert(p, Img::new(360, 150, px.clone()));
+        }
+        st.games_seen = vec!["CS2".into()];
+
+        // Warm caches
+        let mut xrgb = vec![0u32; (pw * ph) as usize];
+        st.page = Page::Library;
+        st.draw(&mut canvas);
+
+        // Animate page transitions, card hover/fade, banners, sliding segments, and dropdown pop-in
+        st.banner = Some(("Moved to Trash · Ctrl+Z to undo".into(), Instant::now(), false));
+        st.mouse = (320.0, 260.0);
+        let t0 = Instant::now();
+        let frames = 60;
+        for f in 0..frames {
+            match f {
+                0 => st.page = Page::Library,
+                20 => {
+                    st.page = Page::Settings;
+                    st.section = Section::Video;
+                }
+                30 => {
+                    st.section = Section::Notifications;
+                }
+                40 => {
+                    st.page = Page::Compress;
+                }
+                _ => {}
+            }
+            st.draw(&mut canvas);
+            canvas.blit_to_xrgb(&mut xrgb);
+        }
+        let elapsed = t0.elapsed().as_secs_f64();
+        let ms_per_frame = elapsed * 1000.0 / frames as f64;
+        let fps = frames as f64 / elapsed;
+        println!("Animated UI transitions @ {pw}x{ph}: {ms_per_frame:.2} ms/frame ({fps:.1} Hz)");
+        if !cfg!(debug_assertions) {
+            assert!(ms_per_frame < 16.0, "Animations too slow for 60fps: {ms_per_frame:.2} ms/frame ({fps:.1} Hz)");
         }
     }
 }

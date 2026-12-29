@@ -72,7 +72,7 @@ mod tests {
 
     #[test]
     fn the_oldest_go_first() {
-        let clip = |i: u64, bytes: u64| Clip { path: format!("{i}.mp4").into(), time: SystemTime::UNIX_EPOCH + Duration::from_secs(100 - i), bytes, len: None, game: None };
+        let clip = |i: u64, bytes: u64| Clip { path: format!("{i}.mp4").into(), time: SystemTime::UNIX_EPOCH + Duration::from_secs(100 - i), bytes, len: None, game: None, kind: crate::media::ClipKind::Raw };
         let clips = [clip(0, 50), clip(1, 10), clip(2, 10), clip(3, 10), clip(4, 10)];
         let names = |limit: u64, stays: &[&str]| -> Vec<String> {
             too_much(&clips, limit, &|p| p != Path::new("foreign.mp4"), &|p| stays.iter().any(|s| Path::new(s) == p)).iter().map(|p| p.display().to_string()).collect()

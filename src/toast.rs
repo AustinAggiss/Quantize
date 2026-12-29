@@ -1,6 +1,7 @@
-//! Click-through Wayland `zwlr_layer_surface_v1` overlay toast (`quantize --toast <kind> [clip]`),
-//! using our shared `gfx::Canvas` renderer + synthesized audio cue (`sound.rs`),
-//! with `org.freedesktop.Notifications` fallback when layer-shell is unavailable.
+//! OS-native desktop notifications (`org.freedesktop.Notifications` via `oc_kde_notify_ex`)
+//! and synthesized audio cues (`sound.rs`) for all out-of-app alerts (`quantize --toast <kind> [clip]`).
+//! Sending via `org.freedesktop.Notifications` with `desktop-entry=quantize` allows users to
+//! toggle, mute, or DND-filter Quantize notifications both in Quantize Settings and in OS settings.
 
 #![allow(dead_code)]
 
@@ -8,13 +9,7 @@ use crate::gfx::*;
 use crate::settings::Settings;
 use crate::{icons, media};
 use std::ffi::CString;
-use std::os::unix::io::{AsFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
-
-use wayland_client::protocol::{wl_buffer, wl_compositor, wl_region, wl_registry, wl_shm, wl_shm_pool, wl_surface};
-use wayland_client::{Connection, Dispatch, QueueHandle};
-use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 pub const SCREEN: &str = "QUANTIZE_SCREEN";
 pub const PAD: f32 = 24.0;
@@ -61,18 +56,18 @@ impl Kind {
 
     pub fn text(self, hotkey: &str, keys: &str, record: Option<&str>, len: Option<f64>) -> (String, String, &'static str) {
         match self {
-            Kind::Saved => ("Clip saved".into(), len.map_or(String::new(), crate::ui::clock), icons::CHECK),
-            Kind::Failed => ("Clip not saved".into(), "Check the save folder".into(), icons::ALERT_TRIANGLE),
-            Kind::Hotkey => (format!("{hotkey} is in use"), "Choose another hotkey".into(), icons::KEYBOARD),
-            Kind::Ready => ("Replay is on".into(), keys.to_string(), icons::PLAYER_RECORD),
-            Kind::Stopped => ("Replay stopped".into(), "It starts again by itself".into(), icons::ALERT_TRIANGLE),
-            Kind::Again => ("Replay is on again".into(), "The buffer starts from zero".into(), icons::PLAYER_RECORD),
-            Kind::Update => ("Update available".into(), format!("Open Quantize to get {hotkey}"), icons::DOWNLOAD),
-            Kind::Filming => ("Recording started".into(), record.map_or("Stop it in Quantize".into(), |k| format!("{k} stops it")), icons::PLAYER_RECORD),
-            Kind::Filmed => ("Recording saved".into(), len.map_or(String::new(), crate::ui::clock), icons::CHECK),
-            Kind::FilmFull => ("Recording stopped".into(), "It is saved. The disk is full".into(), icons::ALERT_TRIANGLE),
-            Kind::FilmKept => ("Recording not ready yet".into(), "It is safe. Quantize tries again".into(), icons::ALERT_TRIANGLE),
-            Kind::FilmFailed => ("Recording not possible".into(), "Check the save folder".into(), icons::ALERT_TRIANGLE),
+            Kind::Saved => ("Clip saved".into(), len.map_or("Saved to library".into(), crate::ui::clock), icons::CHECK),
+            Kind::Failed => ("Clip not saved".into(), "Check save folder".into(), icons::ALERT_TRIANGLE),
+            Kind::Hotkey => (format!("{hotkey} is in use"), "Pick another hotkey".into(), icons::KEYBOARD),
+            Kind::Ready => ("Replay ready".into(), keys.to_string(), icons::PLAYER_RECORD),
+            Kind::Stopped => ("Replay paused on error".into(), "Restarting automatically".into(), icons::ALERT_TRIANGLE),
+            Kind::Again => ("Replay resumed".into(), "Buffer restarted".into(), icons::PLAYER_RECORD),
+            Kind::Update => (format!("Quantize {hotkey} available"), "Open Quantize to update".into(), icons::DOWNLOAD),
+            Kind::Filming => ("Recording started".into(), record.map_or("Stop in Quantize".into(), |k| format!("Press {k} to stop")), icons::PLAYER_RECORD),
+            Kind::Filmed => ("Recording saved".into(), len.map_or("Saved to library".into(), crate::ui::clock), icons::CHECK),
+            Kind::FilmFull => ("Recording stopped".into(), "Saved — disk is full".into(), icons::ALERT_TRIANGLE),
+            Kind::FilmKept => ("Recording finalizing".into(), "Clip is safe, retrying".into(), icons::ALERT_TRIANGLE),
+            Kind::FilmFailed => ("Recording failed".into(), "Check save folder".into(), icons::ALERT_TRIANGLE),
         }
     }
 }
@@ -87,6 +82,7 @@ pub struct Toast {
 }
 
 impl Toast {
+    /// Preview render helper (used by `--shots`).
     pub fn draw(&self, c: &mut Canvas) {
         let b = r(PAD, PAD, W, H);
         c.shadow(b, 12.0, 18.0, 0.55);
@@ -121,193 +117,62 @@ impl Toast {
     }
 }
 
-#[derive(Default)]
-struct LayerState {
-    compositor: Option<wl_compositor::WlCompositor>,
-    shm: Option<wl_shm::WlShm>,
-    layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
-    configured: bool,
-    closed: bool,
-}
-
-impl Dispatch<wl_registry::WlRegistry, ()> for LayerState {
-    fn event(state: &mut Self, reg: &wl_registry::WlRegistry, event: wl_registry::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
-        if let wl_registry::Event::Global { name, interface, version } = event {
-            match interface.as_str() {
-                "wl_compositor" => state.compositor = Some(reg.bind(name, version.min(4), qh, ())),
-                "wl_shm" => state.shm = Some(reg.bind(name, 1, qh, ())),
-                "zwlr_layer_shell_v1" => state.layer_shell = Some(reg.bind(name, version.min(4), qh, ())),
-                _ => {}
+/// Send an OS-native notification via `org.freedesktop.Notifications`.
+/// Passes optional RGBA thumbnail (`img`) or falls back to the embedded Lucide clapperboard icon.
+pub fn notify_native(title: &str, body: &str, urgent: bool, img: Option<&Img>) -> bool {
+    let c_title = CString::new(title).unwrap_or_default();
+    let c_body = CString::new(body).unwrap_or_default();
+    let rc = unsafe {
+        match img {
+            Some(im) if im.w > 0 && im.h > 0 && im.px.len() == (im.w as usize * im.h as usize * 4) => {
+                crate::app::oc_kde_notify_ex(
+                    c_title.as_ptr(),
+                    c_body.as_ptr(),
+                    urgent as i32,
+                    im.px.as_ptr(),
+                    im.w as i32,
+                    im.h as i32,
+                )
             }
+            _ => crate::app::oc_kde_notify_ex(
+                c_title.as_ptr(),
+                c_body.as_ptr(),
+                urgent as i32,
+                std::ptr::null(),
+                0,
+                0,
+            ),
         }
-    }
-}
-
-impl Dispatch<wl_compositor::WlCompositor, ()> for LayerState {
-    fn event(_: &mut Self, _: &wl_compositor::WlCompositor, _: wl_compositor::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-impl Dispatch<wl_surface::WlSurface, ()> for LayerState {
-    fn event(_: &mut Self, _: &wl_surface::WlSurface, _: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-impl Dispatch<wl_region::WlRegion, ()> for LayerState {
-    fn event(_: &mut Self, _: &wl_region::WlRegion, _: wl_region::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-impl Dispatch<wl_shm::WlShm, ()> for LayerState {
-    fn event(_: &mut Self, _: &wl_shm::WlShm, _: wl_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-impl Dispatch<wl_shm_pool::WlShmPool, ()> for LayerState {
-    fn event(_: &mut Self, _: &wl_shm_pool::WlShmPool, _: wl_shm_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-impl Dispatch<wl_buffer::WlBuffer, ()> for LayerState {
-    fn event(_: &mut Self, _: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-impl Dispatch<zwlr_layer_shell_v1::ZwlrLayerShellV1, ()> for LayerState {
-    fn event(_: &mut Self, _: &zwlr_layer_shell_v1::ZwlrLayerShellV1, _: zwlr_layer_shell_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for LayerState {
-    fn event(state: &mut Self, surf: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, event: zwlr_layer_surface_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        match event {
-            zwlr_layer_surface_v1::Event::Configure { serial, .. } => {
-                surf.ack_configure(serial);
-                state.configured = true;
-            }
-            zwlr_layer_surface_v1::Event::Closed => state.closed = true,
-            _ => {}
-        }
-    }
-}
-
-/// Show a 100% click-through Wayland layer-shell overlay on the Overlay layer.
-fn show_layer_shell(toast: &Toast, corner: u32) -> Result<(), String> {
-    let conn = Connection::connect_to_env().map_err(|e| e.to_string())?;
-    let mut eq = conn.new_event_queue();
-    let qh = eq.handle();
-    let display = conn.display();
-    let _reg = display.get_registry(&qh, ());
-    let mut st = LayerState::default();
-    eq.roundtrip(&mut st).map_err(|e| e.to_string())?;
-
-    let comp = st.compositor.clone().ok_or("no wl_compositor")?;
-    let shm = st.shm.clone().ok_or("no wl_shm")?;
-    let shell = st.layer_shell.clone().ok_or("no zwlr_layer_shell_v1")?;
-
-    let pw = (W + 2.0 * PAD) as u32;
-    let ph = (H + 2.0 * PAD) as u32;
-    let mut canvas = Canvas::new(pw, ph, 1.0);
-    canvas.clear(C(0, 0.0));
-    toast.draw(&mut canvas);
-
-    // Create memfd with premultiplied ARGB8888 (little-endian BGRA) for wl_shm
-    let name = CString::new("quantize-toast").unwrap();
-    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err("memfd_create failed".into());
-    }
-    let ofd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let byte_len = (pw * ph * 4) as usize;
-    unsafe {
-        if libc::ftruncate(fd, byte_len as libc::off_t) != 0 {
-            return Err("ftruncate failed".into());
-        }
-        let ptr = libc::mmap(std::ptr::null_mut(), byte_len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
-        if ptr == libc::MAP_FAILED {
-            return Err("mmap failed".into());
-        }
-        let dst = std::slice::from_raw_parts_mut(ptr as *mut u8, byte_len);
-        // tiny-skia RGBA premultiplied -> Wayland ARGB8888 (B, G, R, A in memory on LE)
-        for (d, s) in dst.chunks_exact_mut(4).zip(canvas.pm.data().chunks_exact(4)) {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = s[3];
-        }
-        libc::munmap(ptr, byte_len);
-    }
-
-    let surf = comp.create_surface(&qh, ());
-    // Empty input region = 100% click-through to fullscreen games!
-    let empty = comp.create_region(&qh, ());
-    surf.set_input_region(Some(&empty));
-    empty.destroy();
-
-    let layer_surf = shell.get_layer_surface(&surf, None, zwlr_layer_shell_v1::Layer::Overlay, "quantize-toast".into(), &qh, ());
-    let anchor = match corner {
-        1 => zwlr_layer_surface_v1::Anchor::Top | zwlr_layer_surface_v1::Anchor::Left,
-        2 => zwlr_layer_surface_v1::Anchor::Bottom | zwlr_layer_surface_v1::Anchor::Right,
-        3 => zwlr_layer_surface_v1::Anchor::Bottom | zwlr_layer_surface_v1::Anchor::Left,
-        _ => zwlr_layer_surface_v1::Anchor::Top | zwlr_layer_surface_v1::Anchor::Right,
     };
-    layer_surf.set_anchor(anchor);
-    layer_surf.set_size(pw, ph);
-    layer_surf.set_exclusive_zone(-1);
-    layer_surf.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
-    layer_surf.set_margin(16, 16, 16, 16);
-    surf.commit();
-
-    let start = Instant::now();
-    while !st.configured && !st.closed && start.elapsed() < Duration::from_secs(2) {
-        let _ = eq.roundtrip(&mut st);
-    }
-    if !st.configured {
-        return Err("layer surface never configured".into());
-    }
-
-    let pool = shm.create_pool(ofd.as_fd(), byte_len as i32, &qh, ());
-    let buf = pool.create_buffer(0, pw as i32, ph as i32, (pw * 4) as i32, wl_shm::Format::Argb8888, &qh, ());
-    surf.attach(Some(&buf), 0, 0);
-    surf.damage_buffer(0, 0, pw as i32, ph as i32);
-    surf.commit();
-    let _ = conn.flush();
-
-    let show_start = Instant::now();
-    while !st.closed && show_start.elapsed() < Duration::from_secs(4) {
-        let _ = eq.dispatch_pending(&mut st);
-        std::thread::sleep(Duration::from_millis(50));
-    }
-
-    buf.destroy();
-    pool.destroy();
-    layer_surf.destroy();
-    surf.destroy();
-    let _ = conn.flush();
-    Ok(())
+    rc == 0
 }
 
 pub fn run(kind_str: &str, path: Option<PathBuf>) {
     let kind = Kind::from_arg(kind_str);
     let s = Settings::load();
     let good = matches!(kind, Kind::Saved | Kind::Filmed);
-    let always = matches!(kind, Kind::Hotkey | Kind::Stopped | Kind::Again | Kind::Update | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept);
+    let play_sound = s.sound && (good || matches!(kind, Kind::Failed | Kind::Stopped | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept));
 
-    if s.sound && (good || matches!(kind, Kind::Failed | Kind::Stopped | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept)) {
-        crate::sound::play(good, !s.popup && !always);
+    // Start sound concurrently so the OS notification fires immediately without waiting for audio playback.
+    let sound_thread = play_sound.then(|| {
+        std::thread::spawn(move || {
+            crate::sound::play(good, true);
+        })
+    });
+
+    if s.popup {
+        let hotkey = path
+            .as_ref()
+            .filter(|_| matches!(kind, Kind::Hotkey | Kind::Update))
+            .map_or_else(|| s.hotkey_name(), |p| p.display().to_string());
+        let (img, len) = path.as_ref().filter(|_| good).map_or((None, None), |p| media::thumb(p, 200));
+        let keys = s.keys_text();
+        let record = s.record().map(|k| k.name());
+        let (title, sub, _) = kind.text(&hotkey, &keys, record.as_deref(), len);
+        let _ = notify_native(&title, &sub, kind.is_bad(), img.as_ref());
     }
-    if !s.popup && !always {
-        return;
-    }
 
-    let hotkey = path
-        .as_ref()
-        .filter(|_| matches!(kind, Kind::Hotkey | Kind::Update))
-        .map_or_else(|| s.hotkey_name(), |p| p.display().to_string());
-    let (img, len) = path.as_ref().filter(|_| good).map_or((None, None), |p| media::thumb(p, 200));
-
-    let toast = Toast {
-        kind,
-        img,
-        len,
-        hotkey: hotkey.clone(),
-        keys: s.keys_text(),
-        record: s.record().map(|k| k.name()),
-    };
-
-    if show_layer_shell(&toast, s.corner).is_err() {
-        // Fallback to org.freedesktop.Notifications
-        let (title, sub, _) = kind.text(&hotkey, &toast.keys, toast.record.as_deref(), len);
-        let c_title = CString::new(title).unwrap_or_default();
-        let c_sub = CString::new(sub).unwrap_or_default();
-        unsafe {
-            crate::app::oc_kde_notify(c_title.as_ptr(), c_sub.as_ptr(), kind.is_bad() as i32);
-        }
+    if let Some(t) = sound_thread {
+        let _ = t.join();
     }
 }

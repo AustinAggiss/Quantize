@@ -55,6 +55,71 @@ int oc_media_probe(const char *path, uint32_t *out_w, uint32_t *out_h, double *o
     return w > 0 ? 0 : -1;
 }
 
+typedef struct {
+    int audio_idx;
+    int channels;
+    int is_default;
+    char name[128];
+    char codec[32];
+} OcAudioTrackInfo;
+
+static int is_generic_handler(const char *s) {
+    if (!s || !s[0]) return 1;
+    if (strcasecmp(s, "SoundHandler") == 0) return 1;
+    if (strcasecmp(s, "AudioHandler") == 0) return 1;
+    if (strcasecmp(s, "Core Media Audio") == 0) return 1;
+    if (strcasecmp(s, "Stereo") == 0) return 1;
+    if (strncasecmp(s, "GPAC ", 5) == 0) return 1;
+    if (strncasecmp(s, "IsoMedia", 8) == 0) return 1;
+    if (strncasecmp(s, "Bento4", 6) == 0) return 1;
+    return 0;
+}
+
+/* Probe all audio streams in any FFmpeg-supported container format (MP4, MKV, WebM, MOV, AVI, FLV, TS, etc.). */
+int oc_media_probe_tracks(const char *path, OcAudioTrackInfo *out, int max_tracks) {
+    if (!path || !out || max_tracks <= 0) return 0;
+    av_log_set_level(AV_LOG_ERROR);
+    AVFormatContext *fmt = NULL;
+    if (avformat_open_input(&fmt, path, NULL, NULL) < 0) return 0;
+    if (avformat_find_stream_info(fmt, NULL) < 0) {
+        avformat_close_input(&fmt);
+        return 0;
+    }
+    int count = 0;
+    int aidx = 0;
+    for (unsigned i = 0; i < fmt->nb_streams && count < max_tracks; i++) {
+        AVStream *st = fmt->streams[i];
+        if (st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+        OcAudioTrackInfo *info = &out[count];
+        memset(info, 0, sizeof(*info));
+        info->audio_idx = aidx;
+        info->channels = st->codecpar->ch_layout.nb_channels > 0 ? st->codecpar->ch_layout.nb_channels : 2;
+        info->is_default = (st->disposition & AV_DISPOSITION_DEFAULT) ? 1 : 0;
+        const char *cname = avcodec_get_name(st->codecpar->codec_id);
+        snprintf(info->codec, sizeof(info->codec), "%s", cname ? cname : "audio");
+
+        const AVDictionaryEntry *title = av_dict_get(st->metadata, "title", NULL, 0);
+        const AVDictionaryEntry *mname = av_dict_get(st->metadata, "name", NULL, 0);
+        const AVDictionaryEntry *hdlr = av_dict_get(st->metadata, "handler_name", NULL, 0);
+        const AVDictionaryEntry *lang = av_dict_get(st->metadata, "language", NULL, 0);
+        if (title && title->value && title->value[0]) {
+            snprintf(info->name, sizeof(info->name), "%s", title->value);
+        } else if (mname && mname->value && mname->value[0] && !is_generic_handler(mname->value)) {
+            snprintf(info->name, sizeof(info->name), "%s", mname->value);
+        } else if (hdlr && hdlr->value && !is_generic_handler(hdlr->value)) {
+            snprintf(info->name, sizeof(info->name), "%s", hdlr->value);
+        } else if (lang && lang->value && lang->value[0] && strcasecmp(lang->value, "und") != 0) {
+            snprintf(info->name, sizeof(info->name), "Track %d (%s)", aidx + 1, lang->value);
+        } else {
+            snprintf(info->name, sizeof(info->name), "Track %d", aidx + 1);
+        }
+        count++;
+        aidx++;
+    }
+    avformat_close_input(&fmt);
+    return count;
+}
+
 /* Extract a single RGBA thumbnail at `seek_sec`, scaled to `target_w` preserving aspect ratio. */
 int oc_media_thumb(const char *path, uint32_t target_w, double seek_sec,
                    uint8_t **out_rgba, uint32_t *out_w, uint32_t *out_h, double *out_dur) {
@@ -296,12 +361,15 @@ int oc_media_decode_audio(const char *path, int audio_idx, double start_s, doubl
 
     AVPacket *pkt = av_packet_alloc();
     AVFrame *fr = av_frame_alloc();
+    double running_t = start_s > 0.1 ? (start_s - 0.1) : 0.0;
     while (av_read_frame(fmt, pkt) >= 0) {
         if (pkt->stream_index == sidx) {
             if (avcodec_send_packet(ctx, pkt) == 0) {
                 while (avcodec_receive_frame(ctx, fr) == 0) {
-                    double t = fr->pts != AV_NOPTS_VALUE ? (double)fr->pts * av_q2d(st->time_base) : 0.0;
+                    int64_t pts_val = fr->best_effort_timestamp != AV_NOPTS_VALUE ? fr->best_effort_timestamp : fr->pts;
                     double fdur = (double)fr->nb_samples / (double)(ctx->sample_rate > 0 ? ctx->sample_rate : 48000);
+                    double t = pts_val != AV_NOPTS_VALUE ? (double)pts_val * av_q2d(st->time_base) : running_t;
+                    running_t = t + fdur;
                     if (end_s > 0.0 && t > end_s + 0.05) { av_packet_unref(pkt); goto done; }
                     if (t + fdur < start_s) continue;
 
@@ -331,6 +399,37 @@ int oc_media_decode_audio(const char *path, int audio_idx, double start_s, doubl
             }
         }
         av_packet_unref(pkt);
+    }
+
+    /* Flush decoder and resampler tail */
+    if (avcodec_send_packet(ctx, NULL) == 0) {
+        while (avcodec_receive_frame(ctx, fr) == 0) {
+            int max_out = swr_get_out_samples(swr, fr->nb_samples) + 64;
+            if (len + (size_t)max_out > cap) {
+                cap = (len + (size_t)max_out) * 2;
+                float *nb = realloc(buf, cap * 2 * sizeof(float));
+                if (!nb) { free(buf); buf = NULL; goto done; }
+                buf = nb;
+            }
+            uint8_t *dst[1] = { (uint8_t *)(buf + len * 2) };
+            int got = swr_convert(swr, dst, max_out, (const uint8_t **)fr->extended_data, fr->nb_samples);
+            if (got > 0) len += (size_t)got;
+        }
+    }
+    if (buf) {
+        int delay = swr_get_out_samples(swr, 0) + 64;
+        if (delay > 0) {
+            if (len + (size_t)delay > cap) {
+                cap = (len + (size_t)delay) * 2;
+                float *nb = realloc(buf, cap * 2 * sizeof(float));
+                if (nb) buf = nb;
+            }
+            if (buf && len + (size_t)delay <= cap) {
+                uint8_t *dst[1] = { (uint8_t *)(buf + len * 2) };
+                int got = swr_convert(swr, dst, delay, NULL, 0);
+                if (got > 0) len += (size_t)got;
+            }
+        }
     }
 
 done:
@@ -506,7 +605,8 @@ int oc_media_transcode_video(
         if (ipkt->stream_index != vidx) { av_packet_unref(ipkt); continue; }
         if (avcodec_send_packet(dctx, ipkt) == 0) {
             while (avcodec_receive_frame(dctx, fr) == 0) {
-                double t = fr->pts != AV_NOPTS_VALUE ? (double)fr->pts * av_q2d(ist->time_base) : 0.0;
+                int64_t pts_val = fr->best_effort_timestamp != AV_NOPTS_VALUE ? fr->best_effort_timestamp : fr->pts;
+                double t = pts_val != AV_NOPTS_VALUE ? (double)pts_val * av_q2d(ist->time_base) : 0.0;
                 if (t < a - 0.002) continue;
                 if (t >= b - 0.001) { av_packet_unref(ipkt); goto flush_enc; }
 

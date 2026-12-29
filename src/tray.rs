@@ -13,14 +13,14 @@ pub const W: f32 = 256.0;
 pub const H: f32 = 328.0;
 
 pub fn run() {
-    let (state, _, _, film, _, _) = app::ipc_status();
+    let (state, _, _, film, _, _, _) = app::ipc_status();
     let s = Settings::load();
     let status = match state {
         2 if film > 0 => format!("Recording ({})", crate::ui::clock((film / 1000) as f64)),
-        2 => format!("Replay is on ({})", s.keys_text()),
+        2 => format!("Replay on ({})", s.keys_text()),
         app::PAUSED => "Paused".into(),
-        3 => "No picture".into(),
-        0 => "Quantize daemon is not running".into(),
+        3 => "No signal".into(),
+        0 => "Recorder stopped".into(),
         _ => "Starting".into(),
     };
     println!("{status}");

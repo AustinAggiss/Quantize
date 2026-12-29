@@ -6,7 +6,6 @@ mod audio;
 mod capture;
 mod cut;
 mod discord;
-mod dust;
 mod encoder;
 mod film;
 mod games;
