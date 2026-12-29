@@ -1177,10 +1177,14 @@ impl UiState {
             Action::InstallUpdate => {
                 if let Some(v) = self.update_state.version().map(|s| s.to_string()) {
                     let st = self.daemon_state;
+                    let tx = self.tx.clone();
                     self.update_state = update::State::Loading(v.clone(), 0.2);
                     std::thread::spawn(move || {
                         if update::install(&v, &|_| {}) {
                             update::restart(st);
+                            std::process::exit(0);
+                        } else {
+                            let _ = tx.send(WorkerMsg::UpdateState(update::State::Failed));
                         }
                     });
                 }

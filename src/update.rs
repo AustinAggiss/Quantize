@@ -15,7 +15,7 @@ const PLACE: &str = match option_env!("QUANTIZE_UPDATE_URL") {
     Some(u) => u,
     None => "https://github.com/G-Man64/Quantize/releases",
 };
-const MOST: usize = 64 << 20;
+const MOST: usize = 128 << 20;
 
 pub static FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -51,7 +51,7 @@ pub fn newer(url: &str, now: &str) -> Option<String> {
 
 pub fn load(url: &str) -> Result<Vec<u8>, String> {
     let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "15", "--compressed", url])
+        .args(["-fsSL", "--max-time", "120", "--compressed", url])
         .output()
         .map_err(|e| format!("curl failed: {e}"))?;
     if !out.status.success() {
@@ -84,14 +84,27 @@ pub fn look() -> State {
     }
 }
 
+fn is_appimage() -> bool {
+    std::env::var_os("APPIMAGE").is_some_and(|s| !s.is_empty())
+}
+
+fn clean_appimage_env(cmd: &mut Command) {
+    if is_appimage() {
+        cmd.env_remove("APPIMAGE").env_remove("APPDIR").env_remove("LD_LIBRARY_PATH");
+    }
+}
+
 fn files() -> Option<[PathBuf; 3]> {
-    let exe = crate::app::exe().ok()?;
+    let exe = crate::app::launch_exe().ok()?;
     let name = exe.file_name()?.to_string_lossy().into_owned();
     Some([exe.clone(), exe.with_file_name(format!("{name}-update")), exe.with_file_name(format!("{name}-before-update"))])
 }
 
 fn runs(file: &Path, version: &str) -> bool {
-    let Ok(mut p) = Command::new(file).args(["--is", version]).spawn() else { return false };
+    let mut cmd = Command::new(file);
+    cmd.args(["--is", version]);
+    clean_appimage_env(&mut cmd);
+    let Ok(mut p) = cmd.spawn() else { return false };
     let t = Instant::now();
     while t.elapsed().as_secs() < 15 {
         match p.try_wait() {
@@ -119,7 +132,12 @@ pub fn install(version: &str, step: &dyn Fn(f32)) -> bool {
     let Some([exe, new, old]) = files() else { return false };
     let all = || -> Result<(), String> {
         step(0.1);
-        let data = load(&format!("{PLACE}/download/v{version}/quantize-linux-x86_64"))?;
+        let asset = if is_appimage() {
+            format!("Quantize-{version}-x86_64.AppImage")
+        } else {
+            "quantize-linux-x86_64".to_string()
+        };
+        let data = load(&format!("{PLACE}/download/v{version}/{asset}"))?;
         step(0.8);
         if !data.starts_with(b"\x7fELF") {
             return Err("the download is not a Linux ELF binary".into());
@@ -154,7 +172,7 @@ pub fn clean(all: bool) {
 }
 
 pub fn restart(state: isize) {
-    let Ok(exe) = crate::app::exe() else { return };
+    let Ok(exe) = crate::app::launch_exe() else { return };
     let _ = crate::app::ipc_send("QUIT");
     std::thread::sleep(Duration::from_millis(300));
     if state != 0 {
@@ -162,9 +180,13 @@ pub fn restart(state: isize) {
         if state == crate::app::PAUSED {
             c.arg("--paused");
         }
+        clean_appimage_env(&mut c);
         let _ = c.spawn();
     }
-    let _ = Command::new(&exe).args(["--ui", "--updated"]).spawn();
+    let mut ui = Command::new(&exe);
+    ui.args(["--ui", "--updated"]);
+    clean_appimage_env(&mut ui);
+    let _ = ui.spawn();
 }
 
 pub fn helper() {

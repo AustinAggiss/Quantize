@@ -16,7 +16,7 @@ A fast, lightweight game clipper and instant replay recorder for Linux, written 
 
 [Features](#features) | [Install](#install) | [How it works](#how-it-works) | [Command line](#command-line) | [Build from source](#build-from-source) | [Releases](https://github.com/G-Man64/Quantize/releases/latest)
 
-**Status:** v0.3.0. Built for Arch Linux and CachyOS with KDE Plasma 6 (Wayland, with X11 fallback). Supports NVIDIA, AMD, and Intel GPUs.
+**Status:** v0.3.1. Built for Arch Linux and CachyOS with KDE Plasma 6 (Wayland, with X11 fallback). Supports NVIDIA, AMD, and Intel GPUs.
 
 ## Features
 
@@ -35,12 +35,12 @@ Each [GitHub release](https://github.com/G-Man64/Quantize/releases/latest) inclu
 
 ### AppImage (recommended)
 
-Download `Quantize-0.3.0-x86_64.AppImage` from the [latest release](https://github.com/G-Man64/Quantize/releases/latest), make it executable, and run it:
+Download `Quantize-0.3.1-x86_64.AppImage` from the [latest release](https://github.com/G-Man64/Quantize/releases/latest), make it executable, and run it:
 
 ```sh
-chmod +x Quantize-0.3.0-x86_64.AppImage
-./Quantize-0.3.0-x86_64.AppImage         # Start background recorder and tray icon
-./Quantize-0.3.0-x86_64.AppImage --ui    # Open Library, Editor, Stats, and Settings
+chmod +x Quantize-0.3.1-x86_64.AppImage
+./Quantize-0.3.1-x86_64.AppImage         # Start background recorder and tray icon
+./Quantize-0.3.1-x86_64.AppImage --ui    # Open Library, Editor, Stats, and Settings
 ```
 
 - Clips save to `~/Videos/Quantize` by default.
@@ -120,10 +120,10 @@ cargo test --release
 
 ```sh
 # Headless 10-second synthetic capture, continuous recording, and disk replay buffer benchmark
-QUANTIZE_TEST_SYNTHETIC=1 ./dist/Quantize-0.3.0-x86_64.AppImage --test 10 --film --disk --height 1080 --fps 60 --folder /tmp/quantize-bench
+QUANTIZE_TEST_SYNTHETIC=1 ./dist/Quantize-0.3.1-x86_64.AppImage --test 10 --film --disk --height 1080 --fps 60 --folder /tmp/quantize-bench
 
 # Headless UI screenshot render (library, viewer, editor, stats, settings sections, and toast PNGs)
-./dist/Quantize-0.3.0-x86_64.AppImage --shots /tmp/quantize-shots /tmp/quantize-bench
+./dist/Quantize-0.3.1-x86_64.AppImage --shots /tmp/quantize-shots /tmp/quantize-bench
 ```
 
 ## License
