@@ -816,9 +816,11 @@ impl UiState {
     }
 
     fn execute(&mut self, act: Action, canvas: &Canvas) {
+        if !matches!(act, Action::OpenMenu(_) | Action::Nop) {
+            self.menu = None;
+        }
         match act {
             Action::Page(p) => {
-                self.menu = None;
                 self.listening_key = None;
                 // The editor needs a clip: the newest one, when none is open.
                 if p == Page::Editor && self.player.is_none() {
@@ -2835,6 +2837,49 @@ mod tests {
                 assert!(last.rect.bottom() <= b.bottom());
             }
         }
+    }
+
+    #[test]
+    fn menu_closes_on_select() {
+        let mut st = UiState::new(false, true);
+        st.settings = Settings { unread: true, ..Default::default() };
+        let c = Canvas::new(1280, 773, 1.0);
+        let open = |st: &mut UiState, menu: Menu| {
+            st.execute(Action::OpenMenu(menu), &c);
+            assert!(st.menu.is_some());
+        };
+
+        open(&mut st, Menu::Sort);
+        st.execute(Action::Nop, &c);
+        assert!(st.menu.is_some(), "clicking non-item menu chrome must keep menu open");
+        st.execute(Action::SetSort(2), &c);
+        assert!(st.menu.is_none());
+        assert_eq!(st.settings.sort, 2);
+
+        open(&mut st, Menu::Date);
+        st.execute(Action::SetDate(3), &c);
+        assert!(st.menu.is_none());
+        assert_eq!(st.settings.date, 3);
+
+        open(&mut st, Menu::Screen);
+        st.execute(Action::SetScreen("DP-1".into()), &c);
+        assert!(st.menu.is_none());
+        assert_eq!(st.settings.screen, "DP-1");
+
+        open(&mut st, Menu::Sound);
+        st.execute(Action::SetSoundDev("sink0".into()), &c);
+        assert!(st.menu.is_none());
+        assert_eq!(st.settings.sound_device, "sink0");
+
+        open(&mut st, Menu::Mic);
+        st.execute(Action::SetMicDev("mic0".into()), &c);
+        assert!(st.menu.is_none());
+        assert_eq!(st.settings.mic_device, "mic0");
+
+        open(&mut st, Menu::Track(1));
+        st.execute(Action::SetTrackDev(1, "auto:voice".into()), &c);
+        assert!(st.menu.is_none());
+        assert_eq!(st.settings.track_devices[1], "auto:voice");
     }
 
     #[test]

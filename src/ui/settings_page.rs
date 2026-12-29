@@ -417,7 +417,7 @@ impl UiState {
         let card = r(x, *y, w, sized.iter().map(|s| s.3).sum());
         c.fill(card, 10.0, C(0x171717, 1.0));
         c.ring(card.grow(-0.5), 9.5, wa(0.07), 1.0);
-        let last = sized.len() - 1;
+        let last = sized.len().saturating_sub(1);
         for (i, (row, cw, below, h)) in sized.into_iter().enumerate() {
             let inner = r(x + INSET, *y, w - 2.0 * INSET, h);
             let base = if below { h - CTL - 6.0 } else { h };

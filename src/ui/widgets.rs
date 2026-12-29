@@ -137,7 +137,7 @@ impl UiState {
         c.ring(b.grow(-0.5), 7.5, wa(0.55), 1.0);
         // Long text stays at its end, where the cursor is.
         let mut from = 0;
-        while c.measure(&t[from..], 12.5, false) > b.w - 20.0 {
+        while from < t.len() && c.measure(&t[from..], 12.5, false) > b.w - 20.0 {
             from += t[from..].chars().next().map_or(1, char::len_utf8);
         }
         let shown = &t[from..];
