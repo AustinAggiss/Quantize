@@ -1,6 +1,6 @@
 //! Games: Linux-native game detection (Steam `appmanifest_*.acf` / `SteamAppId`, Proton/Wine `.exe`,
 //! Gamescope, Lutris, Heroic, Flatpak, Discord detectable games list, user custom games)
-//! and clip game tagging via `user.openclip.game` xattr (with subfolder/filename fallback).
+//! and clip game tagging via `user.quantize.game` xattr (with subfolder/filename fallback).
 
 #![allow(dead_code)]
 
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const DESKTOP: &str = "Desktop";
-const XATTR_GAME: &str = "user.openclip.game";
+const XATTR_GAME: &str = "user.quantize.game";
 
 pub fn key(n: &str) -> String {
     n.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
@@ -20,7 +20,7 @@ pub fn key(n: &str) -> String {
 
 pub fn plain_word(n: &str) -> bool {
     const W: [&str; 22] = [
-        "", "openclip", "clip2", "clip", "clips", "replay", "replays", "video", "videos", "capture", "captures", "recording", "recordings", "highlights", "exports", "edited", "medal", "medaltv", "obs",
+        "", "quantize", "clip2", "clip", "clips", "replay", "replays", "video", "videos", "capture", "captures", "recording", "recordings", "highlights", "exports", "edited", "medal", "medaltv", "obs",
         "screenrecording", "favorites", "bandicam",
     ];
     W.contains(&key(n).as_str())
@@ -45,10 +45,10 @@ pub fn bare(stem: &str) -> Option<String> {
 }
 
 pub fn known_path() -> PathBuf {
-    Settings::config_dir().join("openclip-games.txt")
+    Settings::config_dir().join("quantize-games.txt")
 }
 
-/// Write game tag to `user.openclip.game` extended attribute (stays with clip across renames/moves).
+/// Write game tag to `user.quantize.game` extended attribute (stays with clip across renames/moves).
 pub fn set(path: &Path, game: &str) -> std::io::Result<()> {
     let p = CString::new(path.as_os_str().as_bytes()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
     let attr = CString::new(XATTR_GAME).unwrap();
@@ -61,7 +61,7 @@ pub fn set(path: &Path, game: &str) -> std::io::Result<()> {
     }
 }
 
-/// Read game tag from `user.openclip.game` xattr.
+/// Read game tag from `user.quantize.game` xattr.
 pub fn label(path: &Path) -> Option<String> {
     let p = CString::new(path.as_os_str().as_bytes()).ok()?;
     let attr = CString::new(XATTR_GAME).unwrap();
@@ -106,7 +106,7 @@ const NEVER: &[&str] = &[
     "equibop", "teamspeak", "ts3client_linux_amd64", "mumble", "slack", "telegram", "steam",
     "steamwebhelper", "wineserver", "wine64-preloader", "wine-preloader", "pressure-vessel-wrap",
     "reaper", "bwrap", "pv-bwrap", "gamescope", "heroic", "lutris", "bottles", "prismlauncher",
-    "code", "konsole", "dolphin", "plasmashell", "kwin_wayland", "kwin_x11", "openclip",
+    "code", "konsole", "dolphin", "plasmashell", "kwin_wayland", "kwin_x11", "quantize",
     "blender", "krita", "gimp", "godot", "unity", "bash", "zsh", "fish", "sh", "python", "python3",
 ];
 
@@ -195,7 +195,7 @@ pub fn detect_running_game(own: &[(String, String)]) -> Option<(String, String, 
 
         let effective = wine_exe.as_deref().unwrap_or(&base_bin);
         let stem = effective.trim_end_matches(".exe");
-        if effective.is_empty() || NEVER.contains(&stem) || effective.contains("openclip") {
+        if effective.is_empty() || NEVER.contains(&stem) || effective.contains("quantize") {
             continue;
         }
 
@@ -224,7 +224,7 @@ pub fn detect_running_game(own: &[(String, String)]) -> Option<(String, String, 
             }
         }
 
-        // 3. Discord detectable games list (`openclip-games.txt`)
+        // 3. Discord detectable games list (`quantize-games.txt`)
         if best.as_ref().map_or(true, |b| b.0 < 2) {
             for &(kexe, gname) in &known_entries {
                 let kbase = kexe.rsplit(['\\', '/']).next().unwrap_or(kexe);
@@ -329,7 +329,7 @@ mod tests {
     #[test]
     fn names() {
         for (stem, want) in [
-            ("OpenClip 2026-12-21 21-48-10", Some("")),
+            ("Quantize 2026-12-21 21-48-10", Some("")),
             ("Clip_26-09-19_23.45_2", Some("")),
             ("Clip_13.04.26_22.13", Some("")),
             ("2026-04-28 17-52-47", Some("")),
@@ -345,7 +345,7 @@ mod tests {
 
     #[test]
     fn xattr_roundtrip() {
-        let p = std::env::temp_dir().join(format!("openclip-xattr-{}.mp4", std::process::id()));
+        let p = std::env::temp_dir().join(format!("quantize-xattr-{}.mp4", std::process::id()));
         std::fs::write(&p, b"test").unwrap();
         if set(&p, "Counter-Strike 2").is_ok() {
             assert_eq!(label(&p).as_deref(), Some("Counter-Strike 2"));

@@ -1,4 +1,4 @@
-//! The screens of this PC, and the choice of the screen that OpenClip records.
+//! The screens of this PC, and the choice of the screen that Quantize records.
 //! Enumerates outputs via KDE `kscreen-doctor -j` (primary on Plasma 6 Wayland),
 //! with `xrandr` and `/sys/class/drm` fallbacks.
 

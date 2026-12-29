@@ -109,7 +109,7 @@ mod tests {
             assert!(s[0].abs() < 50 && s[s.len() - 1].abs() < 50);
             let f = wav(ok);
             assert_eq!(f.len(), 44 + s.len() * 2);
-            if let Ok(d) = std::env::var("OPENCLIP_SOUNDS") {
+            if let Ok(d) = std::env::var("QUANTIZE_SOUNDS") {
                 std::fs::write(std::path::Path::new(&d).join(name), f).unwrap();
             }
         }

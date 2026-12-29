@@ -1,4 +1,4 @@
-//! Click-through Wayland `zwlr_layer_surface_v1` overlay toast (`openclip --toast <kind> [clip]`),
+//! Click-through Wayland `zwlr_layer_surface_v1` overlay toast (`quantize --toast <kind> [clip]`),
 //! using our shared `gfx::Canvas` renderer + synthesized audio cue (`sound.rs`),
 //! with `org.freedesktop.Notifications` fallback when layer-shell is unavailable.
 
@@ -16,7 +16,7 @@ use wayland_client::protocol::{wl_buffer, wl_compositor, wl_region, wl_registry,
 use wayland_client::{Connection, Dispatch, QueueHandle};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-pub const SCREEN: &str = "OPENCLIP_SCREEN";
+pub const SCREEN: &str = "QUANTIZE_SCREEN";
 pub const PAD: f32 = 24.0;
 pub const W: f32 = 264.0;
 pub const H: f32 = 76.0;
@@ -67,11 +67,11 @@ impl Kind {
             Kind::Ready => ("Replay is on".into(), keys.to_string(), icons::PLAYER_RECORD),
             Kind::Stopped => ("Replay stopped".into(), "It starts again by itself".into(), icons::ALERT_TRIANGLE),
             Kind::Again => ("Replay is on again".into(), "The buffer starts from zero".into(), icons::PLAYER_RECORD),
-            Kind::Update => ("Update available".into(), format!("Open OpenClip to get {hotkey}"), icons::DOWNLOAD),
-            Kind::Filming => ("Recording started".into(), record.map_or("Stop it in OpenClip".into(), |k| format!("{k} stops it")), icons::PLAYER_RECORD),
+            Kind::Update => ("Update available".into(), format!("Open Quantize to get {hotkey}"), icons::DOWNLOAD),
+            Kind::Filming => ("Recording started".into(), record.map_or("Stop it in Quantize".into(), |k| format!("{k} stops it")), icons::PLAYER_RECORD),
             Kind::Filmed => ("Recording saved".into(), len.map_or(String::new(), crate::ui::clock), icons::CHECK),
             Kind::FilmFull => ("Recording stopped".into(), "It is saved. The disk is full".into(), icons::ALERT_TRIANGLE),
-            Kind::FilmKept => ("Recording not ready yet".into(), "It is safe. OpenClip tries again".into(), icons::ALERT_TRIANGLE),
+            Kind::FilmKept => ("Recording not ready yet".into(), "It is safe. Quantize tries again".into(), icons::ALERT_TRIANGLE),
             Kind::FilmFailed => ("Recording not possible".into(), "Check the save folder".into(), icons::ALERT_TRIANGLE),
         }
     }
@@ -198,7 +198,7 @@ fn show_layer_shell(toast: &Toast, corner: u32) -> Result<(), String> {
     toast.draw(&mut canvas);
 
     // Create memfd with premultiplied ARGB8888 (little-endian BGRA) for wl_shm
-    let name = CString::new("openclip-toast").unwrap();
+    let name = CString::new("quantize-toast").unwrap();
     let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
         return Err("memfd_create failed".into());
@@ -230,7 +230,7 @@ fn show_layer_shell(toast: &Toast, corner: u32) -> Result<(), String> {
     surf.set_input_region(Some(&empty));
     empty.destroy();
 
-    let layer_surf = shell.get_layer_surface(&surf, None, zwlr_layer_shell_v1::Layer::Overlay, "openclip-toast".into(), &qh, ());
+    let layer_surf = shell.get_layer_surface(&surf, None, zwlr_layer_shell_v1::Layer::Overlay, "quantize-toast".into(), &qh, ());
     let anchor = match corner {
         1 => zwlr_layer_surface_v1::Anchor::Top | zwlr_layer_surface_v1::Anchor::Left,
         2 => zwlr_layer_surface_v1::Anchor::Bottom | zwlr_layer_surface_v1::Anchor::Right,

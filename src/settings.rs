@@ -1,4 +1,4 @@
-//! Settings. Stored in `openclip.ini` in `$XDG_CONFIG_HOME/openclip` (or next to the
+//! Settings. Stored in `quantize.ini` in `$XDG_CONFIG_HOME/quantize` (or next to the
 //! executable in portable mode).
 
 use std::path::{Path, PathBuf};
@@ -107,7 +107,7 @@ pub fn clip_name(pattern: &str, game: Option<&str>, t: LocalTime, date: u32) -> 
     };
     let time = format!("{:02}-{:02}-{:02}", t.hour, t.minute, t.second);
     let n = file_name(&pattern.replace("{game}", game.unwrap_or(crate::games::DESKTOP)).replace("{date}", &date).replace("{time}", &time));
-    if n.is_empty() { format!("OpenClip {date} {time}") } else { n }
+    if n.is_empty() { format!("Quantize {date} {time}") } else { n }
 }
 
 /// The Videos folder of this user (`xdg-user-dir VIDEOS`, falling back to `$HOME/Videos`).
@@ -143,7 +143,7 @@ pub fn videos() -> PathBuf {
 }
 
 /// A key that saves a clip, and the length of that clip.
-/// Uses the same canonical VK numbers as upstream `openclip.ini` for 1:1 config portability:
+/// Canonical VK numbers used in `quantize.ini` for config portability:
 /// - `0x70..=0x87` = F1..F24
 /// - `0x30..=0x39` = 0..9, `0x41..=0x5a` = A..Z
 /// - `4..=6` = Mouse 3 (middle), Mouse 4 (back/side1), Mouse 5 (forward/side2)
@@ -258,7 +258,7 @@ pub struct Settings {
     pub discord_mb: u32,
     /// Ask GitHub for a new version, once per day.
     pub updates: bool,
-    /// Write what happens to `openclip-log.txt`. See log.rs.
+    /// Write what happens to `quantize-log.txt`. See log.rs.
     pub log: bool,
     /// The new version that a popup told about.
     pub told: String,
@@ -285,7 +285,7 @@ impl Default for Settings {
             record_vk: 0x77,
             record_mods: 2,
             limit_gb: 0,
-            folder: videos().join("OpenClip"),
+            folder: videos().join("Quantize"),
             desktop_audio: true,
             mic: false,
             sound_device: String::new(),
@@ -359,12 +359,12 @@ pub fn read_text(path: &Path) -> std::io::Result<String> {
 }
 
 impl Settings {
-    /// Config directory: portable next to executable if `openclip.ini` exists there or `OPENCLIP_PORTABLE=1`,
-    /// otherwise `$XDG_CONFIG_HOME/openclip` (or `$HOME/.config/openclip`).
+    /// Config directory: portable next to executable if `quantize.ini` exists there or `QUANTIZE_PORTABLE=1`,
+    /// otherwise `$XDG_CONFIG_HOME/quantize` (or `$HOME/.config/quantize`).
     pub fn config_dir() -> PathBuf {
         if let Ok(exe) = crate::app::launch_exe() {
             if let Some(dir) = exe.parent() {
-                if std::env::var_os("OPENCLIP_PORTABLE").is_some() || dir.join("openclip.ini").exists() {
+                if std::env::var_os("QUANTIZE_PORTABLE").is_some() || dir.join("quantize.ini").exists() {
                     return dir.to_path_buf();
                 }
             }
@@ -374,11 +374,11 @@ impl Settings {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("."));
-        base.join("openclip")
+        base.join("quantize")
     }
 
     pub fn path() -> PathBuf {
-        Self::config_dir().join("openclip.ini")
+        Self::config_dir().join("quantize.ini")
     }
 
     /// Read the file. A missing file or a bad value gives the default.
@@ -460,7 +460,7 @@ impl Settings {
 
     /// Favorite clips: a text file with one path in each line.
     pub fn favorites_path() -> PathBuf {
-        Self::config_dir().join("openclip-favorites.txt")
+        Self::config_dir().join("quantize-favorites.txt")
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -646,10 +646,10 @@ mod tests {
 
     #[test]
     fn all_forms_of_text() {
-        let dir = std::env::temp_dir().join(format!("openclip-text-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("quantize-text-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
-        let p = dir.join("openclip.ini");
+        let p = dir.join("quantize.ini");
         let t = "fps=30\r\nname=Caf\u{e9}\r\n";
         let wide = |b: fn(u16) -> [u8; 2]| "\u{feff}".encode_utf16().chain(t.encode_utf16()).flat_map(b).collect::<Vec<u8>>();
         for d in [t.as_bytes().to_vec(), [b"\xef\xbb\xbf", t.as_bytes()].concat(), wide(u16::to_le_bytes), wide(u16::to_be_bytes)] {
@@ -668,10 +668,10 @@ mod tests {
 
     #[test]
     fn unreadable_settings_keep_the_log_off() {
-        let dir = std::env::temp_dir().join(format!("openclip-settings-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("quantize-settings-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
-        let p = dir.join("openclip.ini");
+        let p = dir.join("quantize.ini");
         assert!(Settings::load_from(&p).log);
         assert!(!Settings::load_from(&dir).log);
         for (text, on) in [(&b"fps=60"[..], true), (b"log=0", false), (b"log=1", true), (b"log=0\n\xff", false)] {
@@ -687,7 +687,7 @@ mod tests {
         let t = LocalTime { year: 2026, month: 12, day: 21, hour: 9, minute: 5, second: 7, millisecond: 0 };
         assert_eq!(clip_name(NAME, Some("Counter-Strike: Global Offensive"), t, 0), "Counter-Strike Global Offensive 2026-12-21 09-05-07");
         assert_eq!(clip_name("{game}", None, t, 0), "Desktop");
-        assert_eq!(clip_name("?? ", None, t, 0), "OpenClip 2026-12-21 09-05-07");
+        assert_eq!(clip_name("?? ", None, t, 0), "Quantize 2026-12-21 09-05-07");
         assert_eq!(clip_name("a/b  {time}.", None, t, 0), "ab 09-05-07");
         for (i, want) in ["2026-12-21", "21-12-2026", "12-21-2026", "20261221"].into_iter().enumerate() {
             let n = clip_name(NAME, Some("Counter-Strike 2"), t, i as u32);

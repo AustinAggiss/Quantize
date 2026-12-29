@@ -38,8 +38,8 @@ pub fn done(what: usize) -> Option<PathBuf> {
     l.iter().position(|x| x.0 == what).map(|i| l.remove(i).1)
 }
 
-const DATA: &str = "openclip-film";
-const LIST: &str = "openclip-list";
+const DATA: &str = "quantize-film";
+const LIST: &str = "quantize-list";
 const MAGIC: &[u8; 8] = b"OCFILM1\0";
 const RESERVE: u64 = 300 << 20;
 const LONGEST: u64 = 12 * 3600;
@@ -621,7 +621,7 @@ impl Listed {
         if self.sound[0].sizes.is_empty() {
             return v;
         }
-        v.push((self.sound[0].clone(), "OpenClip"));
+        v.push((self.sound[0].clone(), "Quantize"));
         if let Some(from) = self.parts {
             for (i, own) in self.sound[1..].iter().enumerate() {
                 let mut t = if i == 0 { self.sound[0].cut(from as usize) } else { Track::default() };
@@ -664,7 +664,7 @@ impl Listed {
             bx(m, b"trak", |m| {
                 mp4::tkhd(m, 1, 0, ms, 0, self.size.0, self.size.1);
                 bx(m, b"mdia", |m| {
-                    mp4::mdhd_hdlr(m, self.fps * unit, (span as u32).wrapping_mul(unit), b"vide", "OpenClip");
+                    mp4::mdhd_hdlr(m, self.fps * unit, (span as u32).wrapping_mul(unit), b"vide", "Quantize");
                     bx(m, b"minf", |m| {
                         bx(m, b"vmhd", |m| {
                             u32b(m, 1);
@@ -836,7 +836,7 @@ fn first_bad(f: &mut File, l: &[(u64, u32, bool)]) -> io::Result<Option<u64>> {
 }
 
 fn place() -> PathBuf {
-    crate::settings::Settings::config_dir().join("openclip-recording.txt")
+    crate::settings::Settings::config_dir().join("quantize-recording.txt")
 }
 
 fn folders() -> Vec<PathBuf> {
@@ -934,7 +934,7 @@ mod tests {
 
     #[test]
     fn two_files_one_name() {
-        let d = std::env::temp_dir().join(format!("openclip-pair-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("quantize-pair-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join(format!("Recording.{LIST}")), "old").unwrap();
@@ -956,7 +956,7 @@ mod tests {
 
     #[test]
     fn power_cuts() {
-        let dir = std::env::temp_dir().join(format!("openclip-power-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("quantize-power-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let shared = Shared::new();
@@ -1019,7 +1019,7 @@ mod tests {
 
     #[test]
     fn all_states() {
-        let dir = std::env::temp_dir().join(format!("openclip-film-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("quantize-film-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let shared = Shared::new();
         let sh = AudioShared::new(60, Arc::new(std::sync::atomic::AtomicU32::new(100)));

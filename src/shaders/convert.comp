@@ -1,7 +1,7 @@
 #version 450
 
 // Zero-copy GPU BGRA/RGBA -> NV12 color conversion + 4-tap area downscaling.
-// Direct compute-shader port of OpenClip's src/shaders/convert.hlsl.
+// Direct compute-shader implementation for Quantize's GPU color conversion.
 // Each invocation processes a 4x2 output pixel block:
 //   - Writes 8 luma (Y) samples as 2 coalesced uint32 writes
 //   - Writes 2 chroma (UV) pairs as 1 coalesced uint32 write
@@ -25,7 +25,7 @@ layout(push_constant) uniform Params {
     uint _pad;
 } p;
 
-// BT.709 limited range (16..235 Y, 16..240 UV), matching OpenClip convert.hlsl
+// BT.709 limited range (16..235 Y, 16..240 UV)
 const vec3 K = vec3(0.2126, 0.7152, 0.0722);
 
 vec3 sample_rgb(vec2 uv) {

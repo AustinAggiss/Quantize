@@ -54,10 +54,10 @@ pub fn again(src: &Path, out: &Path, a: f64, b: f64) -> Result<(), String> {
 /// Transcode/cut a clip to fit under `mb` MB for Discord, returning `(output_path, audio_lost)`.
 pub fn small(src: &Path, a: f64, b: f64, how: &Sound, mb: u32, step: &dyn Fn(f32)) -> Result<(PathBuf, bool), String> {
     let limit = mb as u64 * 1_000_000;
-    let all = std::env::temp_dir().join("OpenClip");
+    let all = std::env::temp_dir().join("Quantize");
     let _ = std::fs::create_dir_all(&all);
     static NR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let dir = all.join(format!("copy-openclip-{}-{}.dir", std::process::id(), NR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let dir = all.join(format!("copy-quantize-{}-{}.dir", std::process::id(), NR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
     let mut name = src.file_stem().unwrap_or_default().to_os_string();

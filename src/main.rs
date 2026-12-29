@@ -1,4 +1,4 @@
-//! OpenClip: a native Linux replay clipper. It records the screen in the background.
+//! Quantize: a native Linux replay clipper. It records the screen in the background.
 //! A hotkey saves the last N seconds to an MP4 file.
 
 mod app;
@@ -34,7 +34,7 @@ use encoder::RateControl;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-/// Test mode for measurements: `openclip --test <seconds> [options]`.
+/// Test mode for measurements: `quantize --test <seconds> [options]`.
 /// It records for that time, saves one clip, prints numbers and stops.
 fn test_mode(args: &[String]) {
     let d = settings::Settings::default();

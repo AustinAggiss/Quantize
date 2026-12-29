@@ -1,5 +1,5 @@
-//! The log: what OpenClip does, what goes wrong, and the facts about the PC that explain a fault.
-//! Stored in `openclip-log.txt` inside the config folder. Nothing sends it.
+//! The log: what Quantize does, what goes wrong, and the facts about the PC that explain a fault.
+//! Stored in `quantize-log.txt` inside the config folder. Nothing sends it.
 //! Only events go in, never a line for each frame. Clip names, folders and the name of the user stay out.
 
 use crate::settings::{LocalTime, Settings};
@@ -33,7 +33,7 @@ enum Job {
 }
 
 pub fn path() -> PathBuf {
-    Settings::config_dir().join("openclip-log.txt")
+    Settings::config_dir().join("quantize-log.txt")
 }
 
 pub fn is_on() -> bool {
@@ -185,9 +185,9 @@ impl Alone {
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let name = if cfg!(test) {
-            format!("openclip-log-test-{}.lock", std::process::id())
+            format!("quantize-log-test-{}.lock", std::process::id())
         } else {
-            "openclip-log.lock".into()
+            "quantize-log.lock".into()
         };
         base.join(name)
     }
@@ -241,7 +241,7 @@ fn newer(all: &[u8]) -> String {
     let from = all[from..].iter().position(|b| *b == b'\n').map_or(from, |i| from + i + 1);
     let text = String::from_utf8_lossy(all);
     let mut head = String::new();
-    if let Some(i) = text.rfind("\nOpenClip ").map(|i| i + 1).or_else(|| text.starts_with("OpenClip ").then_some(0)) {
+    if let Some(i) = text.rfind("\nQuantize ").map(|i| i + 1).or_else(|| text.starts_with("Quantize ").then_some(0)) {
         let mut rows = text[i..].split_inclusive('\n');
         head.push_str(rows.next().unwrap());
         head.extend(rows.take_while(|l| l.starts_with("  ")));
@@ -304,7 +304,7 @@ pub fn begin(why: &str, s: &Settings) {
     if !ON.load(Ordering::Relaxed) {
         return;
     }
-    let mut first = format!("OpenClip {}\n", crate::update::VERSION);
+    let mut first = format!("Quantize {}\n", crate::update::VERSION);
     let (why, s) = (line(&stamp(false), why), s.clone());
     std::thread::spawn(move || {
         for l in pc() {
@@ -447,8 +447,8 @@ mod tests {
 
     #[test]
     fn stays_small() {
-        let p = std::env::temp_dir().join(format!("openclip-log-{}.txt", std::process::id()));
-        std::fs::write(&p, "OpenClip 1\n  the pc\n\n").unwrap();
+        let p = std::env::temp_dir().join(format!("quantize-log-{}.txt", std::process::id()));
+        std::fs::write(&p, "Quantize 1\n  the pc\n\n").unwrap();
         let mut most = 0;
         for i in 0..30_000 {
             append(&p, &format!("line {i} {}\n", "x".repeat(50)), false);
@@ -457,7 +457,7 @@ mod tests {
         let t = std::fs::read_to_string(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
         assert!(most < MOST as u64 + 1000 && t.len() > MOST / 4, "{most} {}", t.len());
-        assert!(t.starts_with("OpenClip 1\n  the pc\n(Older lines") && t.ends_with("x\n") && t.contains("line 29999 "));
+        assert!(t.starts_with("Quantize 1\n  the pc\n(Older lines") && t.ends_with("x\n") && t.contains("line 29999 "));
         let nr: Vec<u32> = t.lines().filter_map(|l| l.strip_prefix("line ")?.split(' ').next()?.parse().ok()).collect();
         assert!(nr.windows(2).all(|w| w[0] + 1 == w[1]));
         assert_eq!(t.lines().filter(|l| l.starts_with("line ")).count() + 4, t.lines().count());
@@ -465,7 +465,7 @@ mod tests {
 
     #[test]
     fn no_line_is_lost() {
-        let p = std::env::temp_dir().join(format!("openclip-log-many-{}.txt", std::process::id()));
+        let p = std::env::temp_dir().join(format!("quantize-log-many-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&p);
         const N: usize = 4000;
         std::thread::scope(|s| {
@@ -489,7 +489,7 @@ mod tests {
 
     #[test]
     fn the_caller_never_waits() {
-        let p = std::env::temp_dir().join(format!("openclip-wait-{}.txt", std::process::id()));
+        let p = std::env::temp_dir().join(format!("quantize-wait-{}.txt", std::process::id()));
         let (q, _jobs) = sync_channel(2);
         QUEUE.set(q).ok().unwrap();
         set(true);
@@ -539,7 +539,7 @@ mod tests {
 
     #[test]
     fn finish_reports_repetitions_once() {
-        let p = std::env::temp_dir().join(format!("openclip-finish-{}.txt", std::process::id()));
+        let p = std::env::temp_dir().join(format!("quantize-finish-{}.txt", std::process::id()));
         let (q, jobs) = sync_channel(4);
         std::thread::scope(|s| {
             s.spawn(|| writer(jobs, &p));

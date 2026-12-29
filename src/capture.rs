@@ -1,6 +1,6 @@
 //! Screen capture: KDE Plasma Wayland via `org.freedesktop.portal.ScreenCast` + PipeWire DMA-BUF
 //! (zero-copy with persistent `restore_token`), X11 XShm fallback, plus optional synthetic test source
-//! (`OPENCLIP_TEST_SYNTHETIC=1`) for headless CI verification.
+//! (`QUANTIZE_TEST_SYNTHETIC=1`) for headless CI verification.
 
 #![allow(dead_code)]
 
@@ -97,7 +97,7 @@ pub struct Capture {
     pub elsewhere: bool,
     pub last_frame: OcFrame,
     pub has_frame: bool,
-    /// Optional synthetic test source when OPENCLIP_TEST_SYNTHETIC=1 (headless verification)
+    /// Optional synthetic test source when QUANTIZE_TEST_SYNTHETIC=1 (headless verification)
     synthetic: Option<SyntheticSource>,
 }
 
@@ -111,7 +111,7 @@ struct SyntheticSource {
 
 impl SyntheticSource {
     fn new(w: u32, h: u32) -> Self {
-        let still_after = std::env::var("OPENCLIP_TEST_STILL_AFTER")
+        let still_after = std::env::var("QUANTIZE_TEST_STILL_AFTER")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(180);
@@ -193,7 +193,7 @@ impl Capture {
         };
 
         // Explicit synthetic test mode for headless verification without Portal dialog
-        if std::env::var("OPENCLIP_TEST_SYNTHETIC").ok().as_deref() == Some("1") {
+        if std::env::var("QUANTIZE_TEST_SYNTHETIC").ok().as_deref() == Some("1") {
             let (out_w, out_h) = output_size(def_w, def_h, max_height);
             let vk = if use_shader { VkConverter::new(out_w, out_h).ok() } else { None };
             return Ok(Capture {
@@ -223,14 +223,14 @@ impl Capture {
         let raw = if is_wayland {
             let mods = if use_shader { VkConverter::query_modifiers() } else { vec![] };
             let mut settings = crate::settings::Settings::load();
-            let try_open = |tok: &str, out_tok: &mut [i8; 256], err: &mut [i8; 512]| -> *mut OcCaptureOpaque {
+            let try_open = |tok: &str, m: &[u64], out_tok: &mut [i8; 256], err: &mut [i8; 512]| -> *mut OcCaptureOpaque {
                 let c_tok = CString::new(tok).unwrap_or_else(|_| CString::new("").unwrap());
                 unsafe {
                     oc_cap_open_wayland(
                         fps,
                         c_tok.as_ptr(),
-                        if mods.is_empty() { std::ptr::null() } else { mods.as_ptr() },
-                        mods.len(),
+                        if m.is_empty() { std::ptr::null() } else { m.as_ptr() },
+                        m.len(),
                         out_tok.as_mut_ptr(),
                         out_tok.len(),
                         err.as_mut_ptr(),
@@ -238,14 +238,25 @@ impl Capture {
                     )
                 }
             };
-            let mut ptr = try_open(&settings.restore_token, &mut out_token, &mut err_buf);
+            let mut ptr = try_open(&settings.restore_token, &mods, &mut out_token, &mut err_buf);
+            if ptr.is_null() && !mods.is_empty() {
+                // If DMA-BUF negotiation/allocation failed, retry MemFd-only with the same restore_token first
+                out_token.fill(0);
+                err_buf.fill(0);
+                ptr = try_open(&settings.restore_token, &[], &mut out_token, &mut err_buf);
+            }
             if ptr.is_null() && !settings.restore_token.is_empty() {
                 // Stale or revoked restore_token (e.g. monitor changed): clear and retry once cleanly
                 settings.restore_token.clear();
                 let _ = settings.save();
                 out_token.fill(0);
                 err_buf.fill(0);
-                ptr = try_open("", &mut out_token, &mut err_buf);
+                ptr = try_open("", &mods, &mut out_token, &mut err_buf);
+                if ptr.is_null() && !mods.is_empty() {
+                    out_token.fill(0);
+                    err_buf.fill(0);
+                    ptr = try_open("", &[], &mut out_token, &mut err_buf);
+                }
             }
             if !ptr.is_null() {
                 let new_tok = unsafe { CStr::from_ptr(out_token.as_ptr()).to_string_lossy().into_owned() };

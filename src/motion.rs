@@ -177,4 +177,25 @@ mod tests {
         m.frame();
         assert!(m.on("a", false, 50.0) == 0.0 && !m.busy);
     }
+
+    #[test]
+    fn toggle_stays_constant_across_remount_and_scroll() {
+        let mut m = Motion::new(false);
+        m.fixed = Some(0.016);
+        // Frame 1: draw toggle ON
+        m.frame();
+        assert_eq!(m.to("tog_desktop", 1.0, 1.0, 24.0), 1.0);
+        // Navigate away for 10 frames (toggle is not drawn)
+        for _ in 0..10 {
+            m.frame();
+        }
+        // Return to Settings: toggle must stay immediately at 1.0, never dipping to 0.0
+        m.frame();
+        assert_eq!(m.to("tog_desktop", 1.0, 1.0, 24.0), 1.0);
+        assert!(!m.busy);
+        // User actually clicks toggle OFF on the next frame: smoothly animates downward
+        m.frame();
+        let mid = m.to("tog_desktop", 0.0, 0.0, 24.0);
+        assert!(mid > 0.0 && mid < 1.0 && m.busy, "expected smooth transition, got {mid}");
+    }
 }

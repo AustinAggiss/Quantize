@@ -169,7 +169,7 @@ fn clip_audio(sh: &audio::AudioShared, first: u64, last: u64, fps: u32) -> Vec<m
         sh.wake();
         std::thread::sleep(Duration::from_millis(10));
     }
-    let names = std::iter::once("OpenClip").chain(audio::PARTS);
+    let names = std::iter::once("Quantize").chain(audio::PARTS);
     let mut v: Vec<mp4::AudioInfo> = sh.rings.lock().unwrap().iter().zip(names).map(|(ring, name)| {
         let (got, frames) = ring.range(k_start, k_end);
         let lead_ms = (((got as i64 * FRAME - d0).max(0) * 1000 + RATE / 2) / RATE) as u32;
@@ -333,13 +333,16 @@ fn save_clip(
 }
 
 pub fn run(cfg: Config, shared: Arc<Shared>) {
+    let mut consecutive_fails = 0u32;
     while !shared.quit.load(Ordering::Relaxed) {
+        let attempt_start = Instant::now();
         let r = record(&cfg, &shared);
         shared.film_ms.store(0, Ordering::Relaxed);
         shared.state.store(STATE_ERROR, Ordering::Relaxed);
         match r {
             Ok(true) => break,
             Ok(false) => {
+                consecutive_fails = 0;
                 shared.state.store(STATE_STARTING, Ordering::Relaxed);
                 continue;
             }
@@ -355,7 +358,13 @@ pub fn run(cfg: Config, shared: Arc<Shared>) {
         if cfg.test {
             std::process::exit(1);
         }
-        for _ in 0..20 {
+        if attempt_start.elapsed() >= Duration::from_secs(15) {
+            consecutive_fails = 1;
+        } else {
+            consecutive_fails = consecutive_fails.saturating_add(1);
+        }
+        let backoff_ms = (2000u64 << (consecutive_fails.saturating_sub(1).min(3))).min(15_000);
+        for _ in 0..(backoff_ms / 100) {
             if shared.quit.load(Ordering::Relaxed) {
                 return;
             }

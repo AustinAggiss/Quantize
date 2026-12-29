@@ -28,6 +28,7 @@ pub struct VkConverter {
     phys: vk::PhysicalDevice,
     device: ash::Device,
     queue: vk::Queue,
+    qf_index: u32,
     ext_mem_fd: ash::khr::external_memory_fd::Device,
 
     cmd_pool: vk::CommandPool,
@@ -58,7 +59,7 @@ impl VkConverter {
     pub fn new(dst_w: u32, dst_h: u32) -> Result<Self, String> {
         unsafe {
             let entry = ash::Entry::load().map_err(|e| format!("libvulkan load failed: {e}"))?;
-            let app_name = CString::new("OpenClip").unwrap();
+            let app_name = CString::new("Quantize").unwrap();
             let app_info = vk::ApplicationInfo::default()
                 .application_name(&app_name)
                 .api_version(vk::make_api_version(0, 1, 2, 0));
@@ -269,6 +270,7 @@ impl VkConverter {
                 phys,
                 device,
                 queue,
+                qf_index,
                 ext_mem_fd,
                 cmd_pool,
                 cmd_buf,
@@ -458,7 +460,7 @@ impl VkConverter {
                 .old_layout(vk::ImageLayout::UNDEFINED)
                 .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                 .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(self.qf_index)
                 .image(image)
                 .subresource_range(vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -501,7 +503,7 @@ impl VkConverter {
             let out_barrier = [vk::BufferMemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::MEMORY_READ)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .src_queue_family_index(self.qf_index)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
                 .buffer(self.out_buf)
                 .offset(0)

@@ -565,7 +565,7 @@ OcAudioOut *oc_audio_out_open(void) {
     o->volume = 0.8f;
     o->part_gains[0] = o->part_gains[1] = o->part_gains[2] = 1.0f;
 
-    o->loop = pw_thread_loop_new("openclip-pw-play", NULL);
+    o->loop = pw_thread_loop_new("quantize-pw-play", NULL);
     if (!o->loop) { free(o); return NULL; }
     pw_thread_loop_lock(o->loop);
     if (pw_thread_loop_start(o->loop) < 0) {
@@ -588,9 +588,9 @@ OcAudioOut *oc_audio_out_open(void) {
         PW_KEY_MEDIA_TYPE, "Audio",
         PW_KEY_MEDIA_CATEGORY, "Playback",
         PW_KEY_MEDIA_ROLE, "Movie",
-        PW_KEY_APP_NAME, "OpenClip",
+        PW_KEY_APP_NAME, "Quantize",
         NULL);
-    o->stream = pw_stream_new(o->core, "OpenClip Player", props);
+    o->stream = pw_stream_new(o->core, "Quantize Player", props);
     pw_stream_add_listener(o->stream, &o->listener, &play_events, o);
     uint8_t buf[512];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));

@@ -11,7 +11,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 const APP: &str = "1533544527766229113";
-const LOGO: &str = "openclip";
+const LOGO: &str = "quantize";
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Playing {
@@ -147,16 +147,16 @@ fn quote(t: &str) -> String {
 }
 
 fn activity(p: &Playing, title: bool) -> String {
-    let (game, logo) = (quote(&p.game), "OpenClip");
+    let (game, logo) = (quote(&p.game), "Quantize");
     let pictures = if p.cover.is_empty() {
         format!("\"large_image\":\"{LOGO}\",\"large_text\":\"{logo}\"")
     } else {
         format!("\"large_image\":{},\"large_text\":{game},\"small_image\":\"{LOGO}\",\"small_text\":\"{logo}\"", quote(&p.cover))
     };
     let words = if title {
-        format!("\"name\":{game},\"details\":\"Clipping with OpenClip\",\"status_display_type\":0")
+        format!("\"name\":{game},\"details\":\"Clipping with Quantize\",\"status_display_type\":0")
     } else {
-        format!("\"details\":{game},\"state\":\"Clipping with OpenClip\"")
+        format!("\"details\":{game},\"state\":\"Clipping with Quantize\"")
     };
     format!(
         "{{\"cmd\":\"SET_ACTIVITY\",\"nonce\":\"1\",\"args\":{{\"pid\":{},\"activity\":{{{words},\"timestamps\":{{\"start\":{}}},\"assets\":{{{pictures}}}}}}}}}",
@@ -166,7 +166,7 @@ fn activity(p: &Playing, title: bool) -> String {
 }
 
 fn file() -> PathBuf {
-    Settings::config_dir().join("openclip-covers.txt")
+    Settings::config_dir().join("quantize-covers.txt")
 }
 
 pub fn cover(game: &str) -> Option<String> {
@@ -366,7 +366,7 @@ mod tests {
         let get = |k: &str| all.iter().find(|x| x.1 == k).map(|x| x.2.clone()).unwrap_or_default();
         assert_eq!((get("name").as_str(), get("large_image").as_str(), get("small_image").as_str()), ("Say \"Hi\"", "https://x/y.png", LOGO));
         assert_eq!(t.matches('{').count(), t.matches('}').count());
-        assert_eq!(get("details"), "Clipping with OpenClip");
+        assert_eq!(get("details"), "Clipping with Quantize");
         assert!(has_title(r#"{"cmd":"SET_ACTIVITY","data":{"name":"Say \"Hi\"","type":0},"evt":null}"#, &p.game));
         assert!(!has_title(r#"{"cmd":"SET_ACTIVITY","data":{"name":"Open Clip","type":0},"evt":null}"#, &p.game));
         assert!(!has_title(r#"{"cmd":"SET_ACTIVITY","data":{"code":4000,"message":"name"},"evt":"ERROR"}"#, &p.game));

@@ -171,7 +171,7 @@ static int prop_tooltip(sd_bus *bus, const char *path, const char *iface, const 
         sd_bus_message_append(reply, "s", "");
         sd_bus_message_open_container(reply, 'a', "(iiay)");
         sd_bus_message_close_container(reply);
-        sd_bus_message_append(reply, "ss", "OpenClip", k->tooltip);
+        sd_bus_message_append(reply, "ss", "Quantize", k->tooltip);
         sd_bus_message_close_container(reply);
     }
     pthread_mutex_unlock(&k->lock);
@@ -272,7 +272,7 @@ static int menu_get_layout(sd_bus_message *m, void *userdata, sd_bus_error *err)
         append_menu_item(reply, 9, k->rec_label, true, false, -1);
         append_menu_item(reply, 7, k->state == 4 ? "Resume replay" : "Pause replay", true, false, -1);
         append_menu_item(reply, 102, "", false, true, -1);
-        append_menu_item(reply, 3, "Open OpenClip", true, false, -1);
+        append_menu_item(reply, 3, "Open Quantize", true, false, -1);
         append_menu_item(reply, 2, "Clips folder", true, false, -1);
         append_menu_item(reply, 103, "", false, true, -1);
         append_menu_item(reply, 5, "Start on login", true, false, k->autostart ? 1 : 0);
@@ -512,7 +512,7 @@ OcKdeDbus *oc_kde_start(OcTrayCmdCb on_cmd, OcShortcutCb on_shortcut, void *user
     k->on_shortcut = on_shortcut;
     k->userdata = userdata;
     k->menu_rev = 1;
-    snprintf(k->tooltip, sizeof(k->tooltip), "OpenClip — Starting");
+    snprintf(k->tooltip, sizeof(k->tooltip), "Quantize — Starting");
     snprintf(k->status_label, sizeof(k->status_label), "Starting");
     snprintf(k->save_label, sizeof(k->save_label), "Save clip");
     snprintf(k->rec_label, sizeof(k->rec_label), "Start recording");
@@ -571,8 +571,8 @@ int oc_kde_notify(const char *summary, const char *body, int urgent) {
         "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
         "org.freedesktop.Notifications", "Notify");
     if (r >= 0) {
-        sd_bus_message_append(msg, "susss", "OpenClip", (uint32_t)0, "openclip",
-            summary ? summary : "OpenClip", body ? body : "");
+        sd_bus_message_append(msg, "susss", "Quantize", (uint32_t)0, "quantize",
+            summary ? summary : "Quantize", body ? body : "");
         sd_bus_message_open_container(msg, 'a', "s");
         sd_bus_message_close_container(msg);
         sd_bus_message_open_container(msg, 'a', "{sv}");

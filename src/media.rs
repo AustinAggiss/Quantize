@@ -134,7 +134,7 @@ pub fn thumb_at(path: &Path, target_w: u32, seek_sec: f64) -> (Option<Img>, Opti
         let len = (w * h * 4) as usize;
         let px = unsafe { std::slice::from_raw_parts(ptr, len).to_vec() };
         unsafe { oc_media_free(ptr as *mut c_void) };
-        (Some(Img { w, h, px }), d_opt)
+        (Some(Img::new(w, h, px)), d_opt)
     } else {
         (None, d_opt)
     }
@@ -230,11 +230,11 @@ pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> bool {
 pub fn pick_folder(initial: &Path) -> Option<PathBuf> {
     let init = initial.to_string_lossy().into_owned();
     let out = Command::new("kdialog")
-        .args(["--getexistingdirectory", &init, "--title", "OpenClip — Choose save folder"])
+        .args(["--getexistingdirectory", &init, "--title", "Quantize — Choose save folder"])
         .output()
         .or_else(|_| {
             Command::new("zenity")
-                .args(["--file-selection", "--directory", "--title=OpenClip — Choose save folder"])
+                .args(["--file-selection", "--directory", "--title=Quantize — Choose save folder"])
                 .output()
         })
         .ok()?;
@@ -365,7 +365,7 @@ impl Player {
         let audio = unsafe { oc_audio_out_open() };
         let mut parts_present = [false; 3];
 
-        // Inspect MP4 tracks to detect OpenClip's separate Game/Voice/Microphone tracks
+        // Inspect MP4 tracks to detect Quantize's separate Game/Voice/Microphone tracks
         let mut track_indices: [Option<i32>; 4] = [None; 4]; // 0=mix, 1=Game, 2=Voice, 3=Mic
         if let Ok(mut f) = std::fs::File::open(path) {
             if let Ok((_, tracks)) = crate::cut::index(&mut f) {
@@ -529,11 +529,11 @@ mod tests {
 
     #[test]
     fn freedesktop_trash_and_undo_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("openclip-trash-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("quantize-trash-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let clip = dir.join("clip test #1.mp4");
-        std::fs::write(&clip, b"hello openclip trash").unwrap();
+        std::fs::write(&clip, b"hello quantize trash").unwrap();
 
         let (moved, trashed) = recycle(&[clip.clone()], false);
         assert_eq!(moved.len(), 1);
@@ -544,7 +544,7 @@ mod tests {
         let restored = restore(&[(moved[0].clone(), trashed[0].clone())]);
         assert_eq!(restored, vec![clip.clone()]);
         assert!(clip.exists());
-        assert_eq!(std::fs::read(&clip).unwrap(), b"hello openclip trash");
+        assert_eq!(std::fs::read(&clip).unwrap(), b"hello quantize trash");
         assert!(!trashed[0].exists());
 
         let _ = std::fs::remove_dir_all(&dir);

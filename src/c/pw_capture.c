@@ -485,14 +485,15 @@ static void on_pw_param_changed(void *userdata, uint32_t id, const struct spa_po
     bool has_mod = false;
     const struct spa_pod_prop *mod_prop = spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_modifier);
     if (mod_prop) {
+        uint32_t n_vals = 0, choice = 0;
+        const struct spa_pod *val = spa_pod_get_values(&mod_prop->value, &n_vals, &choice);
+
         /* If PipeWire left the modifier unfixated (DONT_FIXATE), pick one concrete modifier and fixate now! */
         if (mod_prop->flags & SPA_POD_PROP_FLAG_DONT_FIXATE) {
-            uint32_t n_vals = 0, choice = 0;
-            const void *vals = spa_pod_get_values(&mod_prop->value, &n_vals, &choice);
             uint64_t chosen = DRM_FORMAT_MOD_LINEAR;
             bool picked = false;
-            if (vals && n_vals > 0 && mod_prop->value.type == SPA_TYPE_Choice) {
-                const int64_t *mvals = (const int64_t *)vals;
+            if (val && val->type == SPA_TYPE_Long && n_vals > 0) {
+                const int64_t *mvals = (const int64_t *)SPA_POD_BODY_CONST(val);
                 /* Prefer a concrete non-INVALID, non-LINEAR tiled GPU modifier when available */
                 for (uint32_t i = 0; i < n_vals; i++) {
                     uint64_t m = (uint64_t)mvals[i];
@@ -512,6 +513,10 @@ static void on_pw_param_changed(void *userdata, uint32_t id, const struct spa_po
                         }
                     }
                 }
+                if (!picked) {
+                    chosen = (uint64_t)mvals[0];
+                    picked = true;
+                }
             }
             uint8_t fbuf[2048];
             struct spa_pod_builder fb = SPA_POD_BUILDER_INIT(fbuf, sizeof(fbuf));
@@ -524,7 +529,11 @@ static void on_pw_param_changed(void *userdata, uint32_t id, const struct spa_po
             pw_stream_update_params(cap->stream, fparams, fn);
             return;
         }
-        if (spa_pod_get_long(&mod_prop->value, (int64_t *)&mod) == 0 && mod != (uint64_t)DRM_FORMAT_MOD_INVALID) {
+
+        /* Fixated modifier: PipeWire may wrap a single Long inside SPA_TYPE_Choice (SPA_CHOICE_None). */
+        if (val && val->type == SPA_TYPE_Long && n_vals > 0) {
+            const int64_t *mvals = (const int64_t *)SPA_POD_BODY_CONST(val);
+            mod = (uint64_t)mvals[0];
             has_mod = true;
         }
     }
@@ -570,7 +579,8 @@ static void on_pw_process(void *userdata) {
     if (!latest) return;
 
     struct spa_buffer *sb = latest->buffer;
-    if (!sb || sb->n_datas == 0) {
+    if (!sb || sb->n_datas == 0 ||
+        (sb->datas[0].chunk && (sb->datas[0].chunk->flags & SPA_CHUNK_FLAG_CORRUPTED))) {
         pw_stream_queue_buffer(cap->stream, latest);
         return;
     }
@@ -728,7 +738,7 @@ OcCapture *oc_cap_open_wayland(
         snprintf(out_token, out_token_cap, "%s", cap->restore_token);
     }
 
-    cap->loop = pw_thread_loop_new("openclip-pw-video", NULL);
+    cap->loop = pw_thread_loop_new("quantize-pw-video", NULL);
     if (!cap->loop) {
         snprintf(err_buf, err_cap, "pw_thread_loop_new failed");
         goto fail;
@@ -753,9 +763,9 @@ OcCapture *oc_cap_open_wayland(
         PW_KEY_MEDIA_TYPE, "Video",
         PW_KEY_MEDIA_CATEGORY, "Capture",
         PW_KEY_MEDIA_ROLE, "Screen",
-        PW_KEY_APP_NAME, "OpenClip",
+        PW_KEY_APP_NAME, "Quantize",
         NULL);
-    cap->stream = pw_stream_new(cap->core, "OpenClip Screen", props);
+    cap->stream = pw_stream_new(cap->core, "Quantize Screen", props);
     if (!cap->stream) {
         pw_thread_loop_unlock(cap->loop);
         snprintf(err_buf, err_cap, "pw_stream_new failed");
@@ -782,17 +792,20 @@ OcCapture *oc_cap_open_wayland(
     }
     pw_thread_loop_unlock(cap->loop);
 
-    /* Wait up to 4 seconds for negotiated format (and initial frame if screen changes) */
+    /* Wait up to 4 seconds for negotiated format AND buffer allocation (PW_STREAM_STATE_STREAMING) */
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
     deadline.tv_sec += 4;
     pthread_mutex_lock(&cap->lock);
-    while (!cap->has_format && !cap->lost) {
+    while ((!cap->has_format || !cap->ever_streamed) && !cap->lost) {
         if (pthread_cond_timedwait(&cap->cond, &cap->lock, &deadline) == ETIMEDOUT) break;
     }
-    bool failed = cap->lost;
+    bool failed = cap->lost || !cap->has_format;
     if (failed) {
-        snprintf(err_buf, err_cap, "%s", cap->last_err[0] ? cap->last_err : "PipeWire stream failed during negotiation");
+        snprintf(err_buf, err_cap, "%s",
+                 cap->last_err[0] ? cap->last_err
+                                  : (!cap->has_format ? "Timed out waiting for PipeWire video format"
+                                                      : "PipeWire stream failed during negotiation"));
     }
     pthread_mutex_unlock(&cap->lock);
     if (failed) {
@@ -940,7 +953,9 @@ int oc_cap_grab(OcCapture *cap, uint32_t wait_ms, OcFrame *out) {
         out->n_planes = sb->n_datas > 4 ? 4 : sb->n_datas;
         for (uint32_t i = 0; i < out->n_planes; i++) {
             out->fds[i] = (int32_t)sb->datas[i].fd;
-            out->strides[i] = sb->datas[i].chunk ? (uint32_t)sb->datas[i].chunk->stride : out->width * 4;
+            out->strides[i] = (sb->datas[i].chunk && sb->datas[i].chunk->stride > 0)
+                ? (uint32_t)sb->datas[i].chunk->stride
+                : out->width * 4;
             out->offsets[i] = sb->datas[i].chunk ? sb->datas[i].chunk->offset : 0;
         }
         pthread_mutex_unlock(&cap->lock);

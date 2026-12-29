@@ -889,10 +889,10 @@ fn write_tracks(src: &mut File, out: &Path, ftyp: &[u8], tracks: &[Track]) -> io
     Ok(())
 }
 
-/// OpenClip wrote this file: its picture track has that name.
+/// Quantize wrote this file: its picture track has that name.
 pub fn is_ours(src: &Path) -> bool {
     let read = || index(&mut File::open(src)?);
-    read().map_or(false, |(_, t)| t.iter().any(|t| t.video && t.hdlr.windows(9).any(|w| w == b"OpenClip\0")))
+    read().map_or(false, |(_, t)| t.iter().any(|t| t.video && t.hdlr.windows(9).any(|w| w == b"Quantize\0")))
 }
 
 pub fn hides(src: &Path, start: bool) -> bool {
@@ -931,7 +931,7 @@ mod tests {
 
     #[test]
     fn smart_cut_leading_gop_and_discord_share() {
-        let dir = std::env::temp_dir().join(format!("openclip-cut-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("quantize-cut-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("src.mp4");
@@ -967,7 +967,7 @@ mod tests {
         }
         assert!(vframes.len() >= 80, "expected >=80 encoded frames, got {}", vframes.len());
 
-        // Encode 3 seconds of 440Hz tone into 3 AAC tracks (OpenClip + Game + Voice)
+        // Encode 3 seconds of 440Hz tone into 3 AAC tracks (Quantize + Game + Voice)
         let mut aac = Aac::new().unwrap();
         let mut aframes: Vec<std::sync::Arc<[u8]>> = Vec::new();
         let mut pcm = [0i16; FRAME as usize * 2];
@@ -981,7 +981,7 @@ mod tests {
             aac.encode(&pcm, &mut |d| aframes.push(std::sync::Arc::from(d))).unwrap();
         }
         let audio = vec![
-            AudioInfo { frames: aframes.clone(), lead_ms: 0, bitrate: AAC_BITRATE, name: "OpenClip" },
+            AudioInfo { frames: aframes.clone(), lead_ms: 0, bitrate: AAC_BITRATE, name: "Quantize" },
             AudioInfo { frames: aframes.clone(), lead_ms: 0, bitrate: AAC_BITRATE, name: "Game" },
             AudioInfo { frames: aframes, lead_ms: 0, bitrate: AAC_BITRATE, name: "Voice" },
         ];

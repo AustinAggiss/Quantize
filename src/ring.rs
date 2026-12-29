@@ -71,7 +71,7 @@ impl Drop for Block {
 }
 
 impl Store {
-    /// Creates an unlinked temporary file on disk (prefers `$XDG_CACHE_HOME/openclip` or `/var/tmp`,
+    /// Creates an unlinked temporary file on disk (prefers `$XDG_CACHE_HOME/quantize` or `/var/tmp`,
     /// avoiding tmpfs `/tmp` or `$XDG_RUNTIME_DIR` when possible so "Replay on disk" actually saves RAM).
     pub fn new() -> io::Result<Arc<Store>> {
         Self::in_dir(None)
@@ -88,7 +88,7 @@ impl Store {
                 let cache = std::env::var_os("XDG_CACHE_HOME")
                     .map(PathBuf::from)
                     .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-                    .map(|p| p.join("openclip"));
+                    .map(|p| p.join("quantize"));
                 if let Some(c) = cache {
                     if std::fs::create_dir_all(&c).is_ok() {
                         return Some(c);
@@ -98,7 +98,7 @@ impl Store {
                 vartmp.is_dir().then_some(vartmp)
             })
             .unwrap_or_else(std::env::temp_dir);
-        let path = base.join(format!("openclip-replay-{}-{nr}.tmp", std::process::id()));
+        let path = base.join(format!("quantize-replay-{}-{nr}.tmp", std::process::id()));
         let file = File::options().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
         // Unlink immediately: no other process can open it, and the kernel reclaims space on close/crash.
         let _ = std::fs::remove_file(&path);

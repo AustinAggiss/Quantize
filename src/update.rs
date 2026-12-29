@@ -1,4 +1,4 @@
-//! Self-update check and helper (`openclip --update`, `openclip --is <ver>`).
+//! Self-update check and helper (`quantize --update`, `quantize --is <ver>`).
 //! Uses system `curl` so the resident binary carries zero TLS/HTTP crate overhead.
 
 #![allow(dead_code)]
@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const PLACE: &str = match option_env!("OPENCLIP_UPDATE_URL") {
+const PLACE: &str = match option_env!("QUANTIZE_UPDATE_URL") {
     Some(u) => u,
-    None => "https://github.com/m0r1s/openclip/releases",
+    None => "https://github.com/G-Man64/Quantize/releases",
 };
 const MOST: usize = 64 << 20;
 
@@ -119,7 +119,7 @@ pub fn install(version: &str, step: &dyn Fn(f32)) -> bool {
     let Some([exe, new, old]) = files() else { return false };
     let all = || -> Result<(), String> {
         step(0.1);
-        let data = load(&format!("{PLACE}/download/v{version}/openclip-linux-x86_64"))?;
+        let data = load(&format!("{PLACE}/download/v{version}/quantize-linux-x86_64"))?;
         step(0.8);
         if !data.starts_with(b"\x7fELF") {
             return Err("the download is not a Linux ELF binary".into());
@@ -187,21 +187,21 @@ mod tests {
 
     #[test]
     fn versions() {
-        let at = |v: &str| format!("https://github.com/m0r1s/openclip/releases/tag/v{v}");
+        let at = |v: &str| format!("https://github.com/G-Man64/Quantize/releases/tag/v{v}");
         assert_eq!(newer(&at("0.2.0"), "0.1.0").as_deref(), Some("0.2.0"));
         assert_eq!(newer(&at("0.10.0"), "0.9.1").as_deref(), Some("0.10.0"));
         for v in ["0.1.0", "0.0.9", "1.0", "1.0.0-beta", "1.2.3.4", "1.0.0/../x"] {
             assert_eq!(newer(&at(v), "0.1.0"), None, "{v}");
         }
-        assert_eq!(newer("https://github.com/m0r1s/openclip/releases", "0.1.0"), None);
+        assert_eq!(newer("https://github.com/G-Man64/Quantize/releases", "0.1.0"), None);
     }
 
     #[test]
     fn swap_and_back() {
-        let d = std::env::temp_dir().join(format!("openclip-swap-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("quantize-swap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let [exe, new, old] = ["openclip", "openclip-update", "openclip-before-update"].map(|n| d.join(n));
+        let [exe, new, old] = ["quantize", "quantize-update", "quantize-before-update"].map(|n| d.join(n));
         std::fs::write(&exe, "1").unwrap();
         assert!(swap(&exe, &new, &old).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"1");

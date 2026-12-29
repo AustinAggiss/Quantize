@@ -1,10 +1,10 @@
-# Maintainer: OpenClip Linux Port
-pkgname=openclip
+# Maintainer: Quantize
+pkgname=quantize
 pkgver=0.3.0
 pkgrel=1
 pkgdesc="Lightweight native Linux game clipping & replay buffer daemon + editor (KDE Plasma Wayland / PipeWire / NVENC & VA-API)"
 arch=('x86_64')
-url="https://github.com/m0r1s/openclip"
+url="https://github.com/G-Man64/Quantize"
 license=('MIT')
 depends=(
   'ffmpeg'
@@ -52,12 +52,12 @@ check() {
 
 package() {
   cd "${startdir}/.."
-  install -Dm755 "target/release/openclip" "${pkgdir}/usr/bin/openclip"
-  install -Dm644 "packaging/openclip.desktop" "${pkgdir}/usr/share/applications/openclip.desktop"
+  install -Dm755 "target/release/quantize" "${pkgdir}/usr/bin/quantize"
+  install -Dm644 "packaging/quantize.desktop" "${pkgdir}/usr/share/applications/quantize.desktop"
   if [ -f "assets/icon.svg" ]; then
-    install -Dm644 "assets/icon.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/openclip.svg"
+    install -Dm644 "assets/icon.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/quantize.svg"
   fi
   if [ -f "assets/logo.png" ]; then
-    install -Dm644 "assets/logo.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/openclip.png"
+    install -Dm644 "assets/logo.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/quantize.png"
   fi
 }

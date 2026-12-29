@@ -29,20 +29,20 @@ mkdir -p \
   "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
   "$OUT_DIR"
 
-install -Dm755 "$ROOT/target/release/openclip" "$APPDIR/usr/bin/openclip"
+install -Dm755 "$ROOT/target/release/quantize" "$APPDIR/usr/bin/quantize"
 
 cat > "$APPDIR/usr/share/applications/quantize.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=Quantize
 GenericName=Game Clipping & Replay Buffer
-Comment=Native Linux game clipper, replay buffer, continuous recorder, and lossless editor (OpenClip port)
-Exec=openclip --ui
+Comment=Native Linux game clipper, replay buffer, continuous recorder, and lossless editor
+Exec=quantize --ui
 Icon=quantize
 Terminal=false
 Categories=AudioVideo;Video;Recorder;
-Keywords=clip;replay;shadowplay;record;screen;nvenc;vaapi;pipewire;openclip;quantize;
-StartupWMClass=openclip
+Keywords=clip;replay;shadowplay;record;screen;nvenc;vaapi;pipewire;quantize;
+StartupWMClass=quantize
 EOF
 ln -sf usr/share/applications/quantize.desktop "$APPDIR/quantize.desktop"
 
@@ -57,7 +57,7 @@ fi
 
 if [ "$BUNDLE_FFMPEG" = "1" ]; then
   echo "==> Bundling FFmpeg & non-system codec shared libraries (excluding GPU/PipeWire/base system libs)..."
-  python3 - "$APPDIR/usr/bin/openclip" "$APPDIR/usr/lib" <<'PY'
+  python3 - "$APPDIR/usr/bin/quantize" "$APPDIR/usr/lib" <<'PY'
 import os, shutil, subprocess, sys
 
 binary, libdir = sys.argv[1], sys.argv[2]
@@ -108,7 +108,7 @@ if [ -d "${HERE}/usr/lib" ]; then
   export LD_LIBRARY_PATH="${HERE}/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 export PATH="${HERE}/usr/bin:$PATH"
-exec "${HERE}/usr/bin/openclip" "$@"
+exec "${HERE}/usr/bin/quantize" "$@"
 EOF
 chmod +x "$APPDIR/AppRun"
 
@@ -128,6 +128,8 @@ if [ -z "$APPIMAGETOOL" ]; then
 fi
 
 echo "==> Packaging $OUT_IMG..."
-ARCH="$ARCH" "$APPIMAGETOOL" --appimage-extract-and-run --no-appstream "$APPDIR" "$OUT_IMG"
-chmod +x "$OUT_IMG"
+rm -f "${OUT_IMG}.tmp"
+ARCH="$ARCH" "$APPIMAGETOOL" --appimage-extract-and-run --no-appstream "$APPDIR" "${OUT_IMG}.tmp"
+chmod +x "${OUT_IMG}.tmp"
+mv -f "${OUT_IMG}.tmp" "$OUT_IMG"
 echo "==> Done: $OUT_IMG ($(du -h "$OUT_IMG" | cut -f1))"

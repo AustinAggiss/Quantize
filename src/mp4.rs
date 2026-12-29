@@ -334,7 +334,7 @@ fn build_moov(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo], data_start: 
         bx(m, b"trak", |m| {
             tkhd(m, 1, 0, duration_ms, 0, v.width, v.height);
             bx(m, b"mdia", |m| {
-                mdhd_hdlr(m, v.fps * 1000, span * 1000, b"vide", "OpenClip");
+                mdhd_hdlr(m, v.fps * 1000, span * 1000, b"vide", "Quantize");
                 bx(m, b"minf", |m| {
                     bx(m, b"vmhd", |m| {
                         u32b(m, 1);
@@ -468,7 +468,7 @@ pub fn write(path: &Path, v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo]) 
     // Write to a temporary name first. A crash leaves no broken .mp4 file. Two saves can run at the same moment,
     // so each one has its own name.
     static NR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let tmp = path.with_file_name(format!("openclip-{}-{}.mp4.part", std::process::id(), NR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let tmp = path.with_file_name(format!("quantize-{}-{}.mp4.part", std::process::id(), NR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     if let Err(e) = write_data(&tmp, &head, v, frames, audio) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -644,7 +644,7 @@ mod start_code_tests {
 
     #[test]
     fn settle_never_overwrites() {
-        let dir = std::env::temp_dir().join(format!("openclip-settle-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("quantize-settle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let dst = dir.join("clip.mp4");

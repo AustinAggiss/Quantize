@@ -1,7 +1,7 @@
-//! The OpenClip window (`openclip --ui`): Library, Viewer, Editor, Settings, and Values.
+//! The Quantize window (`quantize --ui`): Library, Viewer, Editor, Settings, and Values.
 //! Runs as its own process so closing the UI frees 100% of UI RAM.
 //! Uses `winit` + `softbuffer` + `gfx::Canvas` (`tiny-skia` + embedded Funnel Display 400/600 & Tabler icons).
-//! Also implements `openclip --shots <out> <clips>` headless PNG verification of all views.
+//! Also implements `quantize --shots <out> <clips>` headless PNG verification of all views.
 
 #![allow(dead_code)]
 
@@ -14,11 +14,11 @@ use crate::motion::Motion;
 use crate::settings::{self, Settings, CORNERS, DATES, KEYS, PRESETS};
 use crate::{games, icons, screens, share, tidy, toast, update};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
@@ -43,7 +43,7 @@ fn decode_logo() -> Option<Img> {
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
     buf.truncate(info.buffer_size());
-    Some(Img { w: info.width, h: info.height, px: buf })
+    Some(Img::new(info.width, info.height, buf))
 }
 
 fn auto_scale_for(os_scale: f32, mon_w: u32, mon_h: u32) -> f32 {
@@ -139,7 +139,7 @@ enum Action {
     ToggleFavFilter,
     CycleSort,
     GameFilter(Option<String>),
-    OpenClip(PathBuf),
+    ViewClip(PathBuf),
     EditClip(PathBuf),
     ToggleFav(PathBuf),
     CopyClip(PathBuf),
@@ -166,7 +166,9 @@ enum Action {
     DragGain,
     ResetGain,
     PartGain(usize, f32),
+    PartGainSlider(usize),
     PartMute(usize),
+    ResetPartGains,
     CutSaveNew,
     CutOverwrite,
     // Settings
@@ -265,8 +267,10 @@ struct UiState {
     settings: Settings,
     autostart: bool,
     clips: Vec<Clip>,
+    games_seen: Vec<String>,
     thumbs: HashMap<PathBuf, Img>,
     thumb_req: HashSet<PathBuf>,
+    thumb_queue: Arc<(Mutex<VecDeque<PathBuf>>, Condvar)>,
     favorites: HashSet<PathBuf>,
     selected: HashSet<PathBuf>,
     fav_only: bool,
@@ -327,6 +331,7 @@ struct UiState {
     mouse: (f32, f32),
     mods: ModifiersState,
     hits: Vec<Hit>,
+    last_hover_idx: Option<usize>,
     pressed: Option<(R, Action)>,
     cursor: CursorIcon,
     mo: Motion,
@@ -344,6 +349,27 @@ impl UiState {
             .lines()
             .map(PathBuf::from)
             .collect();
+        let thumb_queue: Arc<(Mutex<VecDeque<PathBuf>>, Condvar)> = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+        // Bounded 2-worker LIFO thumbnail pool so fast library scrolling never spawns a thread storm
+        for _ in 0..2 {
+            let q = thumb_queue.clone();
+            let tx_w = tx.clone();
+            std::thread::spawn(move || loop {
+                let path = {
+                    let (lock, cv) = &*q;
+                    let mut guard = lock.lock().unwrap();
+                    while guard.is_empty() {
+                        guard = cv.wait(guard).unwrap();
+                    }
+                    // LIFO: decode the most recently requested (currently visible) clip first
+                    guard.pop_back().unwrap()
+                };
+                let (img, dur) = media::thumb(&path, 360);
+                if tx_w.send(WorkerMsg::Thumb(path, img, dur)).is_err() {
+                    break;
+                }
+            });
+        }
         let mut st = UiState {
             w: WIN.0,
             h: WIN.1,
@@ -358,8 +384,10 @@ impl UiState {
             settings: s,
             autostart: autostart_is_on(),
             clips: vec![],
+            games_seen: vec![],
             thumbs: HashMap::new(),
             thumb_req: HashSet::new(),
+            thumb_queue,
             favorites: favs,
             selected: HashSet::new(),
             fav_only: false,
@@ -408,6 +436,7 @@ impl UiState {
             mouse: (-1.0, -1.0),
             mods: ModifiersState::empty(),
             hits: vec![],
+            last_hover_idx: None,
             pressed: None,
             cursor: CursorIcon::Default,
             mo: Motion::new(still),
@@ -451,6 +480,14 @@ impl UiState {
         }
         self.clips = clips;
         self.sort_clips();
+        self.games_seen.clear();
+        for cl in &self.clips {
+            if let Some(ref g) = cl.game {
+                if !self.games_seen.contains(g) {
+                    self.games_seen.push(g.clone());
+                }
+            }
+        }
     }
 
     fn sort_clips(&mut self) {
@@ -463,30 +500,32 @@ impl UiState {
         }
     }
 
-    fn visible_clips(&self) -> Vec<Clip> {
+    fn visible_indices(&self) -> Vec<usize> {
         let q = self.search.trim().to_lowercase();
-        self.clips
-            .iter()
-            .filter(|c| {
-                if self.fav_only && !self.favorites.contains(&c.path) {
-                    return false;
+        let mut out = Vec::with_capacity(self.clips.len());
+        for (i, c) in self.clips.iter().enumerate() {
+            if self.fav_only && !self.favorites.contains(&c.path) {
+                continue;
+            }
+            if let Some(ref gf) = self.game_filter {
+                if c.game.as_deref() != Some(gf.as_str()) {
+                    continue;
                 }
-                if let Some(ref gf) = self.game_filter {
-                    if c.game.as_deref() != Some(gf.as_str()) {
-                        return false;
-                    }
+            }
+            if !q.is_empty() {
+                let hit = c.name().to_lowercase().contains(&q)
+                    || c.game.as_deref().unwrap_or("").to_lowercase().contains(&q);
+                if !hit {
+                    continue;
                 }
-                if !q.is_empty() {
-                    let hit = c.name().to_lowercase().contains(&q)
-                        || c.game.as_deref().unwrap_or("").to_lowercase().contains(&q);
-                    if !hit {
-                        return false;
-                    }
-                }
-                true
-            })
-            .cloned()
-            .collect()
+            }
+            out.push(i);
+        }
+        out
+    }
+
+    fn visible_clips(&self) -> Vec<Clip> {
+        self.visible_indices().into_iter().map(|i| self.clips[i].clone()).collect()
     }
 
     fn save_settings(&mut self) {
@@ -547,12 +586,15 @@ impl UiState {
             return;
         }
         self.thumb_req.insert(path.to_path_buf());
-        let p = path.to_path_buf();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let (img, dur) = media::thumb(&p, 360);
-            let _ = tx.send(WorkerMsg::Thumb(p, img, dur));
-        });
+        let (lock, cv) = &*self.thumb_queue;
+        let mut q = lock.lock().unwrap();
+        if q.len() >= 64 {
+            if let Some(dropped) = q.pop_front() {
+                self.thumb_req.remove(&dropped);
+            }
+        }
+        q.push_back(path.to_path_buf());
+        cv.notify_one();
     }
 
     fn open_clip(&mut self, path: PathBuf, edit: bool) {
@@ -792,7 +834,7 @@ impl UiState {
                 self.lib_scroll = 0.0;
                 self.lib_scroll_target = 0.0;
             }
-            Action::OpenClip(p) => {
+            Action::ViewClip(p) => {
                 if self.mods.control_key() && self.page == Page::Library {
                     if !self.selected.remove(&p) {
                         self.selected.insert(p);
@@ -939,6 +981,12 @@ impl UiState {
             Action::PartMute(i) => {
                 if let Some(ref mut pl) = self.player {
                     pl.part_gains[i] = if pl.part_gains[i] > 0.01 { 0.0 } else { 1.0 };
+                    pl.sync_audio(None);
+                }
+            }
+            Action::ResetPartGains => {
+                if let Some(ref mut pl) = self.player {
+                    pl.part_gains = [1.0, 1.0, 1.0];
                     pl.sync_audio(None);
                 }
             }
@@ -1102,6 +1150,7 @@ impl UiState {
             | Action::DragTrimA
             | Action::DragTrimB
             | Action::DragGain
+            | Action::PartGainSlider(_)
             | Action::QualitySlider
             | Action::MicVolSlider
             | Action::FpsSlider
@@ -1209,9 +1258,17 @@ impl UiState {
     }
 
     fn toggle(&mut self, c: &mut Canvas, b: R, on: bool, act: Action) {
-        let hov = self.hit_ex(b.grow(3.0), act, CursorIcon::Pointer, None);
-        let h = self.mo.on(("togh", b.x as i32, b.y as i32), hov, 14.0);
-        let k = self.mo.on(("tog", b.x as i32, b.y as i32), on, 24.0);
+        self.toggle_tip(c, b, on, act, None);
+    }
+
+    fn toggle_tip(&mut self, c: &mut Canvas, b: R, on: bool, act: Action, tip: Option<&'static str>) {
+        // Key by Action discriminant (not screen coordinates) and initialize `first = target` so
+        // toggles NEVER flicker to Off while scrolling or when navigating between pages.
+        let key = std::mem::discriminant(&act);
+        let hov = self.hit_ex(b.grow(3.0), act, CursorIcon::Pointer, tip);
+        let h = self.mo.to(("togh", key), if hov { 1.0 } else { 0.0 }, if hov { 1.0 } else { 0.0 }, 14.0);
+        let target = if on { 1.0 } else { 0.0 };
+        let k = self.mo.to(("tog", key), target, target, 24.0);
         c.fill(b, b.h * 0.5, mix(mix(C(0x222222, 1.0), C(0x2d2d2d, 1.0), h), WHITE, k));
         c.ring(b.grow(-0.5), b.h * 0.5, wa(0.16 + 0.16 * h), 1.0);
         let rad = b.h * 0.5 - 3.0;
@@ -1448,20 +1505,13 @@ impl UiState {
             self.btn(c, r(area.right() - pad - 110.0, top_y, 110.0, 32.0), "Undo (Ctrl+Z)", Some(icons::ARROW_BACK_UP), false, false, Action::UndoDelete);
         }
 
-        // Game filter pills
-        let mut games_seen: Vec<String> = Vec::new();
-        for cl in &self.clips {
-            if let Some(ref g) = cl.game {
-                if !games_seen.contains(g) {
-                    games_seen.push(g.clone());
-                }
-            }
-        }
+        // Game filter pills (cached on rescan)
         let mut gx = area.x + pad;
         let gy = top_y + 42.0;
         self.btn(c, r(gx, gy, 54.0, 26.0), "All", None, self.game_filter.is_none(), false, Action::GameFilter(None));
         gx += 62.0;
-        for g in games_seen.iter().take(8) {
+        let games_list: Vec<String> = self.games_seen.iter().take(8).cloned().collect();
+        for g in &games_list {
             let gw = (c.measure(g, 12.0, false) + 22.0).clamp(58.0, 170.0);
             if gx + gw > area.right() - pad { break; }
             let act = self.game_filter.as_deref() == Some(g.as_str());
@@ -1469,10 +1519,10 @@ impl UiState {
             gx += gw + 8.0;
         }
 
-        // Clip grid
+        // Clip grid (O(visible) virtualized row range, zero per-frame Clip cloning)
         let grid_top = gy + 38.0;
         let grid = r(area.x + pad, grid_top, area.w - 2.0 * pad, area.bottom() - grid_top - pad);
-        let vis = self.visible_clips();
+        let vis = self.visible_indices();
         if vis.is_empty() {
             c.text("No clips yet — press your hotkey to save an instant replay", grid, 14.0, false, Al::C, SUB);
             return;
@@ -1484,31 +1534,44 @@ impl UiState {
         let cw = (grid.w - gap * (cols as f32 - 1.0)) / cols as f32;
         let th = cw * 9.0 / 16.0;
         let ch = th + 54.0;
+        let row_h = ch + gap;
         let rows = (vis.len() + cols - 1) / cols;
-        let max_scroll = (rows as f32 * (ch + gap) - grid.h).max(0.0);
+        let max_scroll = (rows as f32 * row_h - grid.h).max(0.0);
         self.lib_max_scroll = max_scroll;
         self.lib_scroll_target = self.lib_scroll_target.clamp(0.0, max_scroll);
         self.lib_scroll = self.lib_scroll.clamp(0.0, max_scroll);
 
-        for (idx, clip) in vis.iter().enumerate() {
+        let first_row = ((self.lib_scroll - 40.0).max(0.0) / row_h).floor() as usize;
+        let last_row = (((self.lib_scroll + grid.h + 40.0) / row_h).ceil() as usize).min(rows);
+        let first_idx = (first_row * cols).min(vis.len());
+        let last_idx = (last_row * cols).min(vis.len());
+
+        let mut want_thumbs: Vec<PathBuf> = Vec::new();
+        for idx in first_idx..last_idx {
+            let clip_i = vis[idx];
+            let clip_path = self.clips[clip_i].path.clone();
+            let clip_len = self.clips[clip_i].len;
+            let clip_bytes = self.clips[clip_i].bytes;
+            let clip_game = self.clips[clip_i].game.clone();
+            let clip_name = self.clips[clip_i].name();
+
             let col = idx % cols;
             let row = idx / cols;
             let cx = grid.x + col as f32 * (cw + gap);
-            let cy = grid.y + row as f32 * (ch + gap) - self.lib_scroll;
-            if cy + ch < grid.y - 40.0 || cy > grid.bottom() + 40.0 {
-                continue;
+            let cy = grid.y + row as f32 * row_h - self.lib_scroll;
+            if !self.thumbs.contains_key(&clip_path) && !self.thumb_req.contains(&clip_path) {
+                want_thumbs.push(clip_path.clone());
             }
-            self.request_thumb(&clip.path);
 
             let card = r(cx, cy, cw, ch);
-            let is_sel = self.selected.contains(&clip.path);
-            let hov = self.hit(card, Action::OpenClip(clip.path.clone()));
+            let is_sel = self.selected.contains(&clip_path);
+            let hov = self.hit(card, Action::ViewClip(clip_path.clone()));
             let h = self.mo.on(("card", idx), hov, 25.0);
             c.fill(card, 10.0, mix(C(0x161616, 1.0), C(0x1d1d1d, 1.0), h));
             c.ring(card.grow(-0.5), 9.5, if is_sel { WHITE } else { wa(0.08 + 0.14 * h) }, if is_sel { 1.5 } else { 1.0 });
 
             let tr = r(cx + 4.0, cy + 4.0, cw - 8.0, th - 4.0);
-            if let Some(img) = self.thumbs.get(&clip.path) {
+            if let Some(img) = self.thumbs.get(&clip_path) {
                 c.image(img, tr, 7.0);
             } else {
                 c.fill(tr, 7.0, WELL);
@@ -1516,7 +1579,7 @@ impl UiState {
             }
 
             // Duration pill in bottom-right of thumbnail
-            if let Some(len) = clip.len {
+            if let Some(len) = clip_len {
                 let dtxt = clock(len);
                 let dw = c.measure(&dtxt, 11.0, true) + 12.0;
                 let dr = r(tr.right() - dw - 6.0, tr.bottom() - 22.0, dw, 18.0);
@@ -1525,10 +1588,10 @@ impl UiState {
             }
 
             // Quick hover buttons on card (Favorite, Edit, Discord, Trash)
-            let is_fav = self.favorites.contains(&clip.path);
+            let is_fav = self.favorites.contains(&clip_path);
             if hov || is_fav {
                 let fb = r(tr.right() - 28.0, tr.y + 6.0, 22.0, 22.0);
-                let _ = self.hit(fb, Action::ToggleFav(clip.path.clone()));
+                let _ = self.hit(fb, Action::ToggleFav(clip_path.clone()));
                 c.fill(fb, 6.0, C(0x000000, 0.65));
                 if is_fav {
                     c.icon_filled(icons::STAR, fb, 13.0, WHITE);
@@ -1538,34 +1601,37 @@ impl UiState {
             }
             if hov {
                 let eb = r(tr.x + 6.0, tr.y + 6.0, 24.0, 22.0);
-                let _ = self.hit(eb, Action::EditClip(clip.path.clone()));
+                let _ = self.hit(eb, Action::EditClip(clip_path.clone()));
                 c.fill(eb, 6.0, C(0x000000, 0.65));
                 c.icon(icons::SCISSORS, eb, 13.0, WHITE);
 
                 let db = r(tr.x + 34.0, tr.y + 6.0, 24.0, 22.0);
-                let _ = self.hit(db, Action::ShareDiscord(clip.path.clone()));
+                let _ = self.hit(db, Action::ShareDiscord(clip_path.clone()));
                 c.fill(db, 6.0, C(0x000000, 0.65));
                 c.icon(icons::BRAND_DISCORD, db, 13.0, WHITE);
 
                 let tb = r(tr.x + 62.0, tr.y + 6.0, 24.0, 22.0);
-                let _ = self.hit(tb, Action::DeleteClips(vec![clip.path.clone()]));
+                let _ = self.hit(tb, Action::DeleteClips(vec![clip_path.clone()]));
                 c.fill(tb, 6.0, C(0x000000, 0.65));
                 c.icon(icons::TRASH, tb, 13.0, RED);
 
                 let rb = r(tr.x + 90.0, tr.y + 6.0, 24.0, 22.0);
-                let _ = self.hit(rb, Action::RenameClip(clip.path.clone()));
+                let _ = self.hit(rb, Action::RenameClip(clip_path.clone()));
                 c.fill(rb, 6.0, C(0x000000, 0.65));
                 c.icon(icons::PENCIL, rb, 13.0, SUB);
             }
 
             let title = if let Some((ref rp, ref rtxt)) = self.renaming {
-                if rp == &clip.path { format!("{rtxt}|") } else { clip.name() }
+                if rp == &clip_path { format!("{rtxt}|") } else { clip_name }
             } else {
-                clip.name()
+                clip_name
             };
             c.text(&title, r(cx + 10.0, cy + th + 6.0, cw - 20.0, 20.0), 13.0, true, Al::L, TEXT);
-            let sub = format!("{} · {}", clip.game.as_deref().unwrap_or(games::DESKTOP), size_name(clip.bytes));
+            let sub = format!("{} · {}", clip_game.as_deref().unwrap_or(games::DESKTOP), size_name(clip_bytes));
             c.text(&sub, r(cx + 10.0, cy + th + 26.0, cw - 20.0, 18.0), 11.5, false, Al::L, SUB);
+        }
+        for p in want_thumbs {
+            self.request_thumb(&p);
         }
         c.set_clip(None);
 
@@ -1586,8 +1652,8 @@ impl UiState {
             self.page = Page::Library;
             return;
         };
-        let (path, dur, pos, playing, muted, vol, frame) = (
-            pl.path.clone(), pl.duration, pl.pos, pl.playing, pl.muted, pl.volume, pl.frame.clone(),
+        let (path, dur, pos, playing, muted, vol, parts_present, part_gains, frame) = (
+            pl.path.clone(), pl.duration, pl.pos, pl.playing, pl.muted, pl.volume, pl.parts_present, pl.part_gains, pl.frame.clone(),
         );
         let pad = if self.fullscreen { 0.0 } else { 16.0 };
         let vid_h = area.h - if self.fullscreen { 64.0 } else { 104.0 };
@@ -1635,6 +1701,10 @@ impl UiState {
         self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(if self.fullscreen { icons::MINIMIZE } else { icons::MAXIMIZE }), self.fullscreen, false, Action::ToggleFullscreen, Some("Toggle fullscreen (F)"));
         rx -= 92.0;
         self.btn_tip(c, r(rx, cy, 86.0, 34.0), "Edit (E)", Some(icons::SCISSORS), false, true, Action::EditClip(path.clone()), Some("Trim & mix audio in Editor"));
+        if parts_present.iter().filter(|&&b| b).count() >= 2 {
+            rx -= 96.0;
+            self.btn_tip(c, r(rx, cy, 90.0, 34.0), "Tracks", Some(icons::ADJUSTMENTS_HORIZONTAL), self.mixer_open, false, Action::ToggleMixer, Some("Adjust Game, Voice & Mic track volumes"));
+        }
         rx -= 136.0;
         self.btn_tip(c, r(rx, cy, 130.0, 34.0), "Copy for Discord", Some(icons::BRAND_DISCORD), false, false, Action::ShareDiscord(path.clone()), Some("Compress & copy clip for Discord"));
         rx -= 42.0;
@@ -1646,6 +1716,51 @@ impl UiState {
         self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::STAR), is_fav, false, Action::ToggleFav(path.clone()), Some("Toggle favorite"));
         rx -= 42.0;
         self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::TRASH), false, false, Action::DeleteClips(vec![path]), Some("Move clip to Trash (Del)"));
+
+        if self.mixer_open {
+            self.draw_mixer_popup(c, area.right() - 20.0, cy - 8.0, parts_present, part_gains);
+        }
+    }
+
+    fn draw_mixer_popup(&mut self, c: &mut Canvas, anchor_right: f32, anchor_bottom: f32, parts_present: [bool; 3], part_gains: [f32; 3]) {
+        let pw = 368.0;
+        let ph = 208.0;
+        let pop = r((anchor_right - pw).max(16.0), (anchor_bottom - ph).max(16.0), pw, ph);
+        c.shadow(pop, 12.0, 18.0, 0.70);
+        c.fill(pop, 12.0, C(0x181818, 0.98));
+        c.ring(pop.grow(-0.5), 11.5, wa(0.22), 1.0);
+        c.text("Audio Track Mixer", r(pop.x + 14.0, pop.y + 10.0, 200.0, 24.0), 13.5, true, Al::L, TEXT);
+        let modified = part_gains.iter().any(|&g| (g - 1.0).abs() > 0.02);
+        if modified {
+            self.btn_tip(c, r(pop.right() - 74.0, pop.y + 8.0, 60.0, 24.0), "Reset", None, false, false, Action::ResetPartGains, Some("Reset all tracks to 100%"));
+        }
+
+        let names = [("Game", icons::DEVICE_GAMEPAD_2), ("Voice", icons::HEADSET), ("Microphone", icons::MICROPHONE)];
+        let has_multi = parts_present.iter().filter(|&&b| b).count() >= 2;
+        for (i, (name, ic)) in names.iter().enumerate() {
+            let ry = pop.y + 42.0 + i as f32 * 42.0;
+            let present = parts_present[i];
+            let g = part_gains[i];
+            let mb = r(pop.x + 14.0, ry, 28.0, 28.0);
+            let muted_ic = if g <= 0.01 { icons::VOLUME_OFF } else { *ic };
+            self.btn_tip(c, mb, "", Some(muted_ic), g > 0.01 && present, false, Action::PartMute(i), Some(if g > 0.01 { "Mute track" } else { "Unmute track" }));
+            c.text(name, r(pop.x + 48.0, ry, 84.0, 28.0), 12.5, false, Al::L, if present { TEXT } else { DIM });
+            if present {
+                let sbar = r(pop.x + 134.0, ry + 7.0, 166.0, 14.0);
+                self.slider(c, sbar, (g / 2.0).clamp(0.0, 1.0), Action::PartGainSlider(i), Some("Drag to adjust track volume (0% – 200%)"));
+                let pct = format!("{}%", (g * 100.0).round() as u32);
+                c.text(&pct, r(pop.x + 306.0, ry, 48.0, 28.0), 12.0, false, Al::R, if (g - 1.0).abs() > 0.02 { WHITE } else { SUB });
+            } else {
+                c.text("Not recorded in clip", r(pop.x + 134.0, ry, 218.0, 28.0), 11.5, false, Al::L, DIM);
+            }
+        }
+
+        let foot = if has_multi {
+            "Preview updates live. Save or Copy for Discord to export this mix."
+        } else {
+            "Set Sound device to \"Same as system\" in Settings to split Voice & Game."
+        };
+        c.text(foot, r(pop.x + 14.0, pop.bottom() - 28.0, pop.w - 28.0, 20.0), 11.0, false, Al::L, SUB);
     }
 
     fn draw_editor(&mut self, c: &mut Canvas, area: R) {
@@ -1781,26 +1896,7 @@ impl UiState {
 
         // Multi-Track Audio Mixer Popup (Game, Voice, Microphone)
         if self.mixer_open {
-            let pop = r(ex + ew - 300.0, ty - 182.0, 300.0, 174.0);
-            c.shadow(pop, 12.0, 16.0, 0.65);
-            c.fill(pop, 12.0, C(0x181818, 0.98));
-            c.ring(pop.grow(-0.5), 11.5, wa(0.20), 1.0);
-            c.text("Audio Track Mixer", r(pop.x + 14.0, pop.y + 10.0, pop.w - 28.0, 22.0), 13.0, true, Al::L, TEXT);
-            let names = [("Game", icons::DEVICE_GAMEPAD_2), ("Voice", icons::HEADSET), ("Microphone", icons::MICROPHONE)];
-            for (i, (name, ic)) in names.iter().enumerate() {
-                let ry = pop.y + 40.0 + i as f32 * 40.0;
-                let present = parts_present[i];
-                let g = part_gains[i];
-                let mb = r(pop.x + 14.0, ry, 28.0, 28.0);
-                self.btn(c, mb, "", Some(*ic), g > 0.01 && present, false, Action::PartMute(i));
-                c.text(name, r(pop.x + 48.0, ry, 80.0, 28.0), 12.0, false, Al::L, if present { TEXT } else { DIM });
-                // Quick gain steps (0%, 50%, 100%, 150%)
-                for (si, &val) in [0.0f32, 0.5, 1.0, 1.5].iter().enumerate() {
-                    let sb = r(pop.x + 132.0 + si as f32 * 38.0, ry + 2.0, 34.0, 24.0);
-                    let lbl = format!("{}%", (val * 100.0) as u32);
-                    self.btn(c, sb, &lbl, None, (g - val).abs() < 0.05 && present, false, Action::PartGain(i, val));
-                }
-            }
+            self.draw_mixer_popup(c, ex + ew, ty - 8.0, parts_present, part_gains);
         }
     }
 
@@ -1969,31 +2065,125 @@ impl UiState {
 
         // 3. Audio (PipeWire)
         heading(c, &mut y, "Audio (PipeWire)");
-        c.text("Desktop audio", r(x0, y, 160.0, 30.0), 13.0, false, Al::L, TEXT);
-        let d_lbl = if self.settings.sound_device.is_empty() {
-            "Default PipeWire Sink".into()
+
+        // Card A: Desktop & Game Audio
+        let d_on = self.settings.desktop_audio;
+        let d_card = r(x0, y, col_w, 86.0);
+        c.fill(d_card, 10.0, C(0x161616, 1.0));
+        c.ring(d_card.grow(-0.5), 9.5, wa(if d_on { 0.14 } else { 0.07 }), 1.0);
+        c.icon(icons::VOLUME, r(d_card.x + 14.0, d_card.y + 12.0, 20.0, 20.0), 17.0, if d_on { TEXT } else { DIM });
+        c.text("Record desktop & game audio", r(d_card.x + 40.0, d_card.y + 10.0, 320.0, 24.0), 13.5, true, Al::L, if d_on { TEXT } else { SUB });
+        c.text(
+            if d_on { "On" } else { "Off" },
+            r(d_card.right() - 104.0, d_card.y + 10.0, 38.0, 24.0),
+            12.0,
+            true,
+            Al::R,
+            if d_on { C(0x40d87a, 1.0) } else { DIM },
+        );
+        self.toggle_tip(
+            c,
+            r(d_card.right() - 60.0, d_card.y + 10.0, 46.0, 24.0),
+            d_on,
+            Action::ToggleDesktopAudio,
+            Some("Turn desktop & game audio recording on or off"),
+        );
+
+        c.text("Sound device", r(d_card.x + 14.0, d_card.y + 44.0, 146.0, 30.0), 12.5, false, Al::L, if d_on { SUB } else { DIM });
+        let d_lbl = if !d_on {
+            "Disabled — click to enable desktop audio".into()
+        } else if self.settings.sound_device.is_empty() {
+            "Same as system".into()
         } else {
             self.out_devs.iter().find(|d| d.0 == self.settings.sound_device).map_or(self.settings.sound_device.clone(), |d| d.1.clone())
         };
-        self.btn(c, r(x0 + 170.0, y, 300.0, 30.0), &d_lbl, Some(icons::VOLUME), false, false, Action::CycleSoundDev);
-        self.toggle(c, r(x0 + col_w - 46.0, y + 3.0, 46.0, 24.0), self.settings.desktop_audio, Action::ToggleDesktopAudio);
-        y += 40.0;
+        self.btn_tip(
+            c,
+            r(d_card.x + 166.0, d_card.y + 44.0, 340.0, 30.0),
+            &d_lbl,
+            Some(if d_on { icons::VOLUME } else { icons::VOLUME_OFF }),
+            false,
+            false,
+            if d_on { Action::CycleSoundDev } else { Action::ToggleDesktopAudio },
+            Some(if d_on {
+                "Click to switch output device. Keep on \"Same as system\" so voice chat gets its own track"
+            } else {
+                "Desktop & game audio is currently muted. Click to enable"
+            }),
+        );
+        y += 96.0;
 
-        c.text("Microphone", r(x0, y, 160.0, 30.0), 13.0, false, Al::L, TEXT);
-        let m_lbl = if self.settings.mic_device.is_empty() {
-            "Default PipeWire Source".into()
+        // Card B: Microphone
+        let m_on = self.settings.mic;
+        let m_card = r(x0, y, col_w, 122.0);
+        c.fill(m_card, 10.0, C(0x161616, 1.0));
+        c.ring(m_card.grow(-0.5), 9.5, wa(if m_on { 0.14 } else { 0.07 }), 1.0);
+        c.icon(icons::MICROPHONE, r(m_card.x + 14.0, m_card.y + 12.0, 20.0, 20.0), 17.0, if m_on { TEXT } else { DIM });
+        c.text("Record microphone", r(m_card.x + 40.0, m_card.y + 10.0, 320.0, 24.0), 13.5, true, Al::L, if m_on { TEXT } else { SUB });
+        c.text(
+            if m_on { "On" } else { "Off" },
+            r(m_card.right() - 104.0, m_card.y + 10.0, 38.0, 24.0),
+            12.0,
+            true,
+            Al::R,
+            if m_on { C(0x40d87a, 1.0) } else { DIM },
+        );
+        self.toggle_tip(
+            c,
+            r(m_card.right() - 60.0, m_card.y + 10.0, 46.0, 24.0),
+            m_on,
+            Action::ToggleMic,
+            Some("Turn microphone recording on or off"),
+        );
+
+        c.text("Input device", r(m_card.x + 14.0, m_card.y + 44.0, 146.0, 30.0), 12.5, false, Al::L, if m_on { SUB } else { DIM });
+        let m_lbl = if !m_on {
+            "Disabled — click to enable microphone".into()
+        } else if self.settings.mic_device.is_empty() {
+            "Same as system".into()
         } else {
             self.mic_devs.iter().find(|d| d.0 == self.settings.mic_device).map_or(self.settings.mic_device.clone(), |d| d.1.clone())
         };
-        self.btn(c, r(x0 + 170.0, y, 300.0, 30.0), &m_lbl, Some(icons::MICROPHONE), false, false, Action::CycleMicDev);
-        self.toggle(c, r(x0 + col_w - 46.0, y + 3.0, 46.0, 24.0), self.settings.mic, Action::ToggleMic);
-        y += 38.0;
+        self.btn_tip(
+            c,
+            r(m_card.x + 166.0, m_card.y + 44.0, 340.0, 30.0),
+            &m_lbl,
+            Some(if m_on { icons::MICROPHONE } else { icons::MICROPHONE_OFF }),
+            false,
+            false,
+            if m_on { Action::CycleMicDev } else { Action::ToggleMic },
+            Some(if m_on {
+                "Click to choose which microphone input to record"
+            } else {
+                "Microphone recording is currently off. Click to enable"
+            }),
+        );
 
-        c.text(&format!("Microphone volume: {}%", self.settings.mic_volume), r(x0, y, 180.0, 28.0), 13.0, false, Al::L, SUB);
-        let mbar = r(x0 + 170.0, y + 7.0, 300.0, 14.0);
+        c.text(&format!("Mic volume: {}%", self.settings.mic_volume), r(m_card.x + 14.0, m_card.y + 84.0, 146.0, 26.0), 12.5, false, Al::L, if m_on { SUB } else { DIM });
+        let mbar = r(m_card.x + 166.0, m_card.y + 90.0, 340.0, 14.0);
         let mf = self.settings.mic_volume as f32 / 200.0;
-        self.slider(c, mbar, mf, Action::MicVolSlider, Some("Microphone gain (0% – 200%)"));
-        y += 46.0;
+        self.slider(c, mbar, mf, Action::MicVolSlider, Some("Microphone recording gain (0% – 200%)"));
+        y += 132.0;
+
+        // Multi-track audio explanation & live status callout
+        let voice_sep_on = self.settings.desktop_audio && self.settings.sound_device.is_empty();
+        let card = r(x0, y, col_w, 74.0);
+        c.fill(card, 10.0, C(0x161616, 1.0));
+        c.ring(card.grow(-0.5), 9.5, if voice_sep_on { C(0x3fd87a, 0.25) } else { wa(0.10) }, 1.0);
+        c.icon(icons::ADJUSTMENTS_HORIZONTAL, r(card.x + 12.0, card.y + 10.0, 18.0, 18.0), 15.0, if voice_sep_on { C(0x40d87a, 1.0) } else { SUB });
+        c.text("Separate audio tracks (Game · Voice · Microphone)", r(card.x + 36.0, card.y + 9.0, 360.0, 20.0), 12.5, true, Al::L, TEXT);
+        let badge_txt = if voice_sep_on { "Voice split active" } else { "Voice split off" };
+        let badge_col = if voice_sep_on { C(0x40d87a, 1.0) } else { C(0xf5b942, 1.0) };
+        c.text(badge_txt, r(card.right() - 140.0, card.y + 9.0, 126.0, 20.0), 11.5, true, Al::R, badge_col);
+        c.text(
+            "If your friend was too loud, turn them down afterwards. Quantize records the game, the voice chat, and your",
+            r(card.x + 14.0, card.y + 32.0, card.w - 28.0, 18.0), 11.5, false, Al::L, SUB,
+        );
+        c.text(
+            "microphone as separate tracks. Voice chat gets its own track only while \"Sound device\" is \"Same as system\".",
+            r(card.x + 14.0, card.y + 49.0, card.w - 28.0, 18.0), 11.5, false, Al::L, SUB,
+        );
+        y += 90.0;
 
         // 4. Clips, Folder & Storage Limit
         heading(c, &mut y, "Clips & Storage");
@@ -2180,6 +2370,12 @@ impl UiState {
                 if let Some(ref mut pl) = self.player {
                     let g = (1.0 - ((my - (b.y + 56.0)) / 28.0)).clamp(0.0, 1.0) * 2.0;
                     pl.gain = g;
+                    pl.sync_audio(None);
+                }
+            }
+            Action::PartGainSlider(i) => {
+                if let Some(ref mut pl) = self.player {
+                    pl.part_gains[*i] = ((frac as f32 * 2.0) * 20.0).round() / 20.0;
                     pl.sync_audio(None);
                 }
             }
@@ -2438,6 +2634,7 @@ struct UiApp {
     state: UiState,
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    surf_size: (u32, u32),
     canvas: Canvas,
     dirty: bool,
     last_redraw: Instant,
@@ -2463,7 +2660,7 @@ impl ApplicationHandler for UiApp {
             .with_inner_size(LogicalSize::new(init_w.max(MIN.0), init_h.max(MIN.1)))
             .with_min_inner_size(LogicalSize::new(880.0, 560.0));
         if let Some(ref logo) = self.state.logo {
-            if let Ok(ic) = Icon::from_rgba(logo.px.clone(), logo.w, logo.h) {
+            if let Ok(ic) = Icon::from_rgba(logo.px.to_vec(), logo.w, logo.h) {
                 attrs = attrs.with_window_icon(Some(ic));
             }
         }
@@ -2532,13 +2729,20 @@ impl ApplicationHandler for UiApp {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.state.mouse = (position.x as f32 / self.state.scale, position.y as f32 / self.state.scale);
+                let (mx, my) = (position.x as f32 / self.state.scale, position.y as f32 / self.state.scale);
+                self.state.mouse = (mx, my);
                 if self.state.dragging.is_some() {
-                    self.state.apply_drag(self.state.mouse.0, self.state.mouse.1);
+                    self.state.apply_drag(mx, my);
+                    self.dirty = true;
+                } else {
+                    // Only redraw on hover when the hovered hit target actually changed (saves 100% idle mouse CPU)
+                    let cur_hit = self.state.hits.iter().rposition(|h| h.rect.has(mx, my));
+                    if cur_hit != self.state.last_hover_idx {
+                        self.state.last_hover_idx = cur_hit;
+                        self.dirty = true;
+                    }
                 }
-                self.dirty = true;
-                // Coalesce high-polling-rate (1000 Hz) mouse events to monitor cadence (~144 Hz)
-                if self.last_redraw.elapsed() >= Duration::from_millis(7) {
+                if self.dirty && self.last_redraw.elapsed() >= Duration::from_millis(4) {
                     if let Some(ref w) = self.window { w.request_redraw(); }
                 }
             }
@@ -2597,6 +2801,7 @@ impl ApplicationHandler for UiApp {
                                     | Action::DragTrimA
                                     | Action::DragTrimB
                                     | Action::DragGain
+                                    | Action::PartGainSlider(_)
                                     | Action::QualitySlider
                                     | Action::MicVolSlider
                                     | Action::FpsSlider
@@ -2604,7 +2809,7 @@ impl ApplicationHandler for UiApp {
                                     | Action::ScrollBarLib
                                     | Action::ScrollBarSet
                             ) {
-                                if matches!(act, Action::QualitySlider | Action::MicVolSlider | Action::FpsSlider | Action::KeyLengthSlider(_)) {
+                                if matches!(act, Action::PartGainSlider(_) | Action::QualitySlider | Action::MicVolSlider | Action::FpsSlider | Action::KeyLengthSlider(_)) {
                                     // Convert padded hit rect back to visual bar bounds
                                     self.state.drag_bar = r(rect.x + 6.0, rect.y + 6.0, (rect.w - 12.0).max(1.0), (rect.h - 12.0).max(1.0));
                                 } else if matches!(act, Action::ScrollBarLib | Action::ScrollBarSet) {
@@ -2661,7 +2866,10 @@ impl ApplicationHandler for UiApp {
                 if let (Some(ref mut surf), Some(ref win)) = (&mut self.surface, &self.window) {
                     let sz = win.inner_size();
                     if let (Some(nw), Some(nh)) = (NonZeroU32::new(sz.width), NonZeroU32::new(sz.height)) {
-                        let _ = surf.resize(nw, nh);
+                        if self.surf_size != (sz.width, sz.height) {
+                            let _ = surf.resize(nw, nh);
+                            self.surf_size = (sz.width, sz.height);
+                        }
                         if let Ok(mut buf) = surf.buffer_mut() {
                             self.canvas.blit_to_xrgb(&mut buf);
                             let _ = buf.present();
@@ -2686,11 +2894,11 @@ impl ApplicationHandler for UiApp {
         if self.state.mo.busy || self.state.dust.is_some() || self.state.snip.is_some() || self.state.scale_dirty {
             redraw = true;
         }
-        if redraw && self.last_redraw.elapsed() >= Duration::from_millis(6) {
+        if redraw && self.last_redraw.elapsed() >= Duration::from_millis(4) {
             if let Some(ref w) = self.window { w.request_redraw(); }
         }
         let active = self.dirty || self.state.mo.busy || self.state.dragging.is_some() || self.state.player.as_ref().map_or(false, |p| p.playing);
-        let wait_ms = if active { 7 } else { 100 };
+        let wait_ms = if active { 4 } else { 100 };
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(wait_ms)));
     }
 }
@@ -2702,6 +2910,7 @@ pub fn run(updated: bool) {
         state: UiState::new(updated, still),
         window: None,
         surface: None,
+        surf_size: (0, 0),
         canvas: Canvas::new(WIN.0 as u32, WIN.1 as u32, 1.0),
         dirty: true,
         last_redraw: Instant::now() - Duration::from_secs(1),
@@ -2709,14 +2918,14 @@ pub fn run(updated: bool) {
     let _ = event_loop.run_app(&mut app);
 }
 
-/// Headless PNG renderer of all UI views (`openclip --shots <output> <clips>`).
+/// Headless PNG renderer of all UI views (`quantize --shots <output> <clips>`).
 pub fn shots(out_dir: &Path, clips_dir: &Path) {
     let _ = std::fs::create_dir_all(out_dir);
     let mut st = UiState::new(false, true);
     st.settings.folder = clips_dir.to_path_buf();
     st.daemon_state = 2;
     st.filled_ms = 30_000;
-    st.stats_text = "screen=DP-1\nsource=3440x1440@240\nvideo=2580x1080@60\nencoder=NVIDIA NVENC H.264\nconversion=PipeWire DMA-BUF -> Vulkan Compute\nlimit=16400000\nms=45000\nframes=2700\nlate=0\nimages=1200\nencoded=1201\nbytes=42000000\nring=28000000\nram=28000000\ndisk=0\nlost=0\nsound=620000\ntracks=3\ndev0=PipeWire Default\ndev1=None\nopens=1\njumps=0\nsaved_ms=48\nsaved_bytes=14000000\n".into();
+    st.stats_text = "screen=DP-1\nsource=3440x1440@240\nvideo=2580x1080@60\nencoder=NVIDIA NVENC H.264\nconversion=PipeWire DMA-BUF -> Vulkan Compute\nlimit=16400000\nms=45000\nframes=2700\nlate=0\nimages=1200\nencoded=1201\nbytes=42000000\nring=28000000\nram=28000000\ndisk=0\nlost=0\nsound=620000\ntracks=3\ndev0=Same as system\ndev1=None\nopens=1\njumps=0\nsaved_ms=48\nsaved_bytes=14000000\n".into();
     st.rescan();
 
     // Synchronously generate thumbnails for up to 6 clips
@@ -2785,4 +2994,67 @@ pub fn shots(out_dir: &Path, clips_dir: &Path) {
     t.draw(&mut tcanvas);
     let _ = tcanvas.save_png(&out_dir.join("toast.png"));
     println!("rendered UI shots to {}", out_dir.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_scroll_runs_over_60hz() {
+        let (pw, ph, sc) = (2960u32, 1240u32, 1.75f32);
+        let mut canvas = Canvas::new(pw, ph, sc);
+        let mut st = UiState::new(false, true);
+        st.phys_w = pw;
+        st.phys_h = ph;
+        st.scale = sc;
+        st.w = pw as f32 / sc;
+        st.h = ph as f32 / sc;
+        st.page = Page::Library;
+        st.clips.clear();
+        st.thumbs.clear();
+
+        // Populate 40 realistic clips with 360x150 thumbnails (3440x1440 ultrawide aspect)
+        let mut px = vec![0u8; 360 * 150 * 4];
+        for (i, ch) in px.chunks_exact_mut(4).enumerate() {
+            ch[0] = (i & 0xff) as u8;
+            ch[1] = ((i >> 4) & 0xff) as u8;
+            ch[2] = 160;
+            ch[3] = 255;
+        }
+        for i in 0..40 {
+            let p = PathBuf::from(format!("/tmp/fake-clip-{i}.mp4"));
+            st.clips.push(Clip {
+                path: p.clone(),
+                time: std::time::SystemTime::UNIX_EPOCH,
+                bytes: 28_000_000 + i as u64 * 123_456,
+                len: Some(30.0),
+                game: Some(format!("Game {}", i % 4)),
+            });
+            st.thumbs.insert(p, Img::new(360, 150, px.clone()));
+        }
+        st.games_seen = (0..4).map(|i| format!("Game {i}")).collect();
+
+        // Warm up caches (1 frame)
+        let mut xrgb = vec![0u32; (pw * ph) as usize];
+        st.draw(&mut canvas);
+        canvas.blit_to_xrgb(&mut xrgb);
+
+        // Measure 60 continuous scroll frames (draw + full 3.67M-px XRGB blit)
+        let t0 = Instant::now();
+        for f in 0..60 {
+            st.lib_scroll_target = (f as f32 * 24.0).min(st.lib_max_scroll);
+            st.lib_scroll = st.lib_scroll_target;
+            st.draw(&mut canvas);
+            canvas.blit_to_xrgb(&mut xrgb);
+        }
+        let elapsed = t0.elapsed().as_secs_f64();
+        let ms_per_frame = elapsed * 1000.0 / 60.0;
+        let fps = 60.0 / elapsed;
+        println!("Library scroll @ {pw}x{ph} (40 clips): {ms_per_frame:.2} ms/frame ({fps:.1} Hz)");
+        // In debug builds just verify it runs; in release builds enforce >60 Hz (<16.6 ms/frame)
+        if !cfg!(debug_assertions) {
+            assert!(ms_per_frame < 16.0, "Library scroll too slow: {ms_per_frame:.2} ms/frame ({fps:.1} Hz)");
+        }
+    }
 }

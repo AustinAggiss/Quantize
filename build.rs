@@ -68,7 +68,7 @@ fn main() {
         }
     }
 
-    build.compile("openclip_native");
+    build.compile("quantize_native");
     println!("cargo:rustc-link-lib=dl");
     println!("cargo:rustc-link-lib=pthread");
     println!("cargo:rustc-link-lib=m");

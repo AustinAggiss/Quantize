@@ -13,6 +13,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/opt.h>
+#include <pipewire/extensions/metadata.h>
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
 
@@ -130,7 +131,7 @@ static void on_dev_global(void *data, uint32_t id, uint32_t permissions,
     const char *media_class = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
     if (!media_class) return;
     bool match = c->want_mic
-        ? (strcmp(media_class, "Audio/Source") == 0)
+        ? (strcmp(media_class, "Audio/Source") == 0 || strcmp(media_class, "Audio/Source/Virtual") == 0)
         : (strcmp(media_class, "Audio/Sink") == 0);
     if (!match) return;
     const char *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
@@ -191,17 +192,36 @@ void oc_audio_list_devices(int want_mic, OcDevCb cb, void *userdata) {
 
 /* ------------------------- PipeWire Multi-Track Audio Capture ------------------------- */
 
-typedef void (*OcAudioPktCb)(int lane, int64_t ts_ns, const int16_t *pcm, int frames, void *userdata);
+/*
+ * Lanes passed to Rust callback:
+ *   0 = Desktop sink monitor (full system mix or chosen sound device)
+ *   1 = Voice chat streams (Discord, Vesktop, TeamSpeak, Mumble, VOIP sinks, Communication role)
+ *   2 = Microphone input
+ *   3 = Non-voice Game/Desktop streams feeding default sink (clean zero-bleed Game track)
+ */
+typedef void (*OcAudioPktCb)(int lane, uint32_t stream_id, int64_t ts_ns, const int16_t *pcm, int frames, void *userdata);
 
 static const char *VOICE_APPS[] = {
     "discord", "discordptb", "discordcanary", "vesktop", "equibop",
-    "armcord", "webcord", "teamspeak", "ts3client_linux_amd64", "mumble", "guilded",
+    "armcord", "webcord", "legcord", "dorc", "ripcord",
+    "teamspeak", "ts3client", "mumble", "guilded", "revolt",
+    "element", "telegram", "skype", "zoom", "slack",
+    "webrtc", "voip", "voiceengine", "steam voice",
     NULL
 };
 
-static bool is_voice_name(const char *s) {
+static bool str_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !hay[0] || !needle || !needle[0]) return false;
+    char low[256];
+    size_t i = 0;
+    for (; hay[i] && i + 1 < sizeof(low); i++) low[i] = (char)tolower((unsigned char)hay[i]);
+    low[i] = '\0';
+    return strstr(low, needle) != NULL;
+}
+
+static bool is_voice_text(const char *s) {
     if (!s || !s[0]) return false;
-    char low[128];
+    char low[256];
     size_t i = 0;
     for (; s[i] && i + 1 < sizeof(low); i++) low[i] = (char)tolower((unsigned char)s[i]);
     low[i] = '\0';
@@ -211,15 +231,78 @@ static bool is_voice_name(const char *s) {
     return false;
 }
 
+static bool is_voice_props(const struct spa_dict *props) {
+    const char *role = spa_dict_lookup(props, PW_KEY_MEDIA_ROLE);
+    if (role && strcasecmp(role, "Communication") == 0) return true;
+    const char *bin = spa_dict_lookup(props, PW_KEY_APP_PROCESS_BINARY);
+    const char *app = spa_dict_lookup(props, PW_KEY_APP_NAME);
+    const char *node_name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+    const char *desc = spa_dict_lookup(props, PW_KEY_NODE_DESCRIPTION);
+    const char *mname = spa_dict_lookup(props, PW_KEY_MEDIA_NAME);
+    return is_voice_text(bin) || is_voice_text(app) || is_voice_text(node_name) ||
+           is_voice_text(desc) || is_voice_text(mname);
+}
+
+static bool is_self_props(const struct spa_dict *props) {
+    const char *app = spa_dict_lookup(props, PW_KEY_APP_NAME);
+    const char *node_name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+    const char *bin = spa_dict_lookup(props, PW_KEY_APP_PROCESS_BINARY);
+    return str_contains_ci(app, "quantize") || str_contains_ci(node_name, "quantize") ||
+           str_contains_ci(bin, "quantize");
+}
+
+/* Extract `"name":"..."` from WirePlumber default.audio.sink JSON metadata */
+static bool parse_json_name(const char *json, char *out, size_t cap) {
+    if (!json) return false;
+    const char *p = strstr(json, "\"name\"");
+    if (!p) return false;
+    p = strchr(p + 6, ':');
+    if (!p) return false;
+    while (*p && (*p == ':' || *p == ' ' || *p == '\t')) p++;
+    if (*p != '"') return false;
+    p++;
+    size_t i = 0;
+    while (*p && *p != '"' && i + 1 < cap) {
+        if (*p == '\\' && p[1]) p++;
+        out[i++] = *p++;
+    }
+    out[i] = '\0';
+    return i > 0;
+}
+
+#define MAX_TRACKED_NODES 64
+#define MAX_TRACKED_LINKS 256
+#define MAX_SUB_STREAMS 16
+
 typedef struct OcAudioCap OcAudioCap;
 
 typedef struct {
     OcAudioCap *owner;
-    int lane; /* 0 = desktop, 1 = voice, 2 = mic */
+    int lane; /* 0 = desktop, 1 = voice, 2 = mic, 3 = game */
+    uint32_t stream_id;
     struct pw_stream *stream;
     struct spa_hook listener;
     bool active;
 } AudioLaneStream;
+
+typedef struct {
+    uint32_t id;
+    char name[256];
+} SinkInfo;
+
+typedef struct {
+    uint32_t id;
+    char serial[64];
+    char name[256];
+    bool is_voice;
+    bool is_self;
+} OutNodeInfo;
+
+typedef struct {
+    uint32_t id;
+    uint32_t out_node;
+    uint32_t in_node;
+} LinkInfo;
 
 struct OcAudioCap {
     struct pw_thread_loop *loop;
@@ -227,18 +310,31 @@ struct OcAudioCap {
     struct pw_core *core;
     struct pw_registry *reg;
     struct spa_hook reg_listener;
+    struct pw_metadata *meta;
+    struct spa_hook meta_listener;
+    uint32_t meta_id;
 
     AudioLaneStream desktop;
-    AudioLaneStream voice;
     AudioLaneStream mic;
+    AudioLaneStream voice_streams[MAX_SUB_STREAMS];
+    AudioLaneStream game_streams[MAX_SUB_STREAMS];
+
+    SinkInfo sinks[MAX_TRACKED_NODES];
+    size_t n_sinks;
+    OutNodeInfo outputs[MAX_TRACKED_NODES];
+    size_t n_outputs;
+    LinkInfo links[MAX_TRACKED_LINKS];
+    size_t n_links;
+    char default_sink_name[256];
 
     bool want_desktop;
     bool want_mic;
-    bool want_voice_sep; /* true when desktop is default device */
+    bool want_voice_sep; /* true only when desktop_dev is empty ("Same as system") */
     char desktop_dev[256];
     char mic_dev[256];
-    uint32_t voice_node_id;
-    char voice_target_name[256];
+
+    volatile int active_voice_count;
+    volatile int active_game_count;
 
     OcAudioPktCb cb;
     void *userdata;
@@ -259,7 +355,7 @@ static void on_audio_process(void *userdata) {
         if (frames > 0 && cap->cb) {
             int64_t ts = mono_ns_now() - ((int64_t)frames * 1000000000LL / 48000LL);
             const int16_t *pcm = (const int16_t *)((const uint8_t *)sb->datas[0].data + off);
-            cap->cb(ls->lane, ts, pcm, frames, cap->userdata);
+            cap->cb(ls->lane, ls->stream_id, ts, pcm, frames, cap->userdata);
         }
     }
     pw_stream_queue_buffer(ls->stream, b);
@@ -271,20 +367,25 @@ static const struct pw_stream_events audio_stream_events = {
 };
 
 static int connect_audio_stream(
-    OcAudioCap *cap, AudioLaneStream *ls, int lane,
-    const char *stream_name, bool capture_sink, const char *target_obj, uint32_t target_id
+    OcAudioCap *cap, AudioLaneStream *ls, int lane, uint32_t stream_id,
+    const char *stream_name, bool capture_sink, bool dont_reconnect, const char *target_obj
 ) {
+    memset(ls, 0, sizeof(*ls));
     ls->owner = cap;
     ls->lane = lane;
+    ls->stream_id = stream_id;
     struct pw_properties *props = pw_properties_new(
         PW_KEY_MEDIA_TYPE, "Audio",
         PW_KEY_MEDIA_CATEGORY, "Capture",
         PW_KEY_MEDIA_ROLE, "Screen",
-        PW_KEY_APP_NAME, "OpenClip",
+        PW_KEY_APP_NAME, "Quantize",
         PW_KEY_NODE_LATENCY, "1024/48000",
         NULL);
     if (capture_sink) {
         pw_properties_set(props, PW_KEY_STREAM_CAPTURE_SINK, "true");
+    }
+    if (dont_reconnect) {
+        pw_properties_set(props, "node.dont-reconnect", "true");
     }
     if (target_obj && target_obj[0]) {
         pw_properties_set(props, PW_KEY_TARGET_OBJECT, target_obj);
@@ -305,7 +406,7 @@ static int connect_audio_stream(
     const struct spa_pod *params[1];
     params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &info);
 
-    int r = pw_stream_connect(ls->stream, PW_DIRECTION_INPUT, target_id,
+    int r = pw_stream_connect(ls->stream, PW_DIRECTION_INPUT, PW_ID_ANY,
         PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS,
         params, 1);
     if (r < 0) {
@@ -317,37 +418,274 @@ static int connect_audio_stream(
     return 0;
 }
 
+static void disconnect_audio_stream(AudioLaneStream *ls) {
+    if (ls->stream) {
+        spa_hook_remove(&ls->listener);
+        pw_stream_destroy(ls->stream);
+        ls->stream = NULL;
+    }
+    ls->active = false;
+    ls->stream_id = 0;
+}
+
+static uint32_t resolve_default_sink_id(OcAudioCap *cap) {
+    if (cap->default_sink_name[0]) {
+        for (size_t i = 0; i < cap->n_sinks; i++) {
+            if (strcmp(cap->sinks[i].name, cap->default_sink_name) == 0) {
+                return cap->sinks[i].id;
+            }
+        }
+    }
+    /* Fallback: if our desktop capture stream is linked from a sink, use that sink */
+    if (cap->desktop.stream) {
+        uint32_t did = pw_stream_get_node_id(cap->desktop.stream);
+        if (did != SPA_ID_INVALID) {
+            for (size_t i = 0; i < cap->n_links; i++) {
+                if (cap->links[i].in_node == did) {
+                    uint32_t src = cap->links[i].out_node;
+                    for (size_t j = 0; j < cap->n_sinks; j++) {
+                        if (cap->sinks[j].id == src) return src;
+                    }
+                }
+            }
+        }
+    }
+    /* Second fallback: sink receiving the most links from Stream/Output/Audio nodes */
+    uint32_t best = 0;
+    size_t best_cnt = 0;
+    for (size_t i = 0; i < cap->n_sinks; i++) {
+        size_t cnt = 0;
+        for (size_t j = 0; j < cap->n_links; j++) {
+            if (cap->links[j].in_node == cap->sinks[i].id) cnt++;
+        }
+        if (cnt > best_cnt) {
+            best_cnt = cnt;
+            best = cap->sinks[i].id;
+        }
+    }
+    return best;
+}
+
+static bool node_links_to(OcAudioCap *cap, uint32_t out_node, uint32_t in_node) {
+    for (size_t i = 0; i < cap->n_links; i++) {
+        if (cap->links[i].out_node == out_node && cap->links[i].in_node == in_node) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void sync_sub_pool(
+    OcAudioCap *cap, AudioLaneStream *pool, int lane, const char *label,
+    const uint32_t *want_ids, const char **want_targets, size_t n_want
+) {
+    /* Disconnect streams no longer in want_ids */
+    for (size_t s = 0; s < MAX_SUB_STREAMS; s++) {
+        if (!pool[s].active) continue;
+        bool keep = false;
+        for (size_t w = 0; w < n_want; w++) {
+            if (pool[s].stream_id == want_ids[w]) { keep = true; break; }
+        }
+        if (!keep) disconnect_audio_stream(&pool[s]);
+    }
+    /* Connect newly wanted streams */
+    for (size_t w = 0; w < n_want; w++) {
+        bool exists = false;
+        for (size_t s = 0; s < MAX_SUB_STREAMS; s++) {
+            if (pool[s].active && pool[s].stream_id == want_ids[w]) { exists = true; break; }
+        }
+        if (exists) continue;
+        for (size_t s = 0; s < MAX_SUB_STREAMS; s++) {
+            if (!pool[s].active) {
+                connect_audio_stream(cap, &pool[s], lane, want_ids[w], label, false, true, want_targets[w]);
+                break;
+            }
+        }
+    }
+}
+
+static void reconcile_separated_streams(OcAudioCap *cap) {
+    if (!cap->want_voice_sep) return;
+
+    uint32_t def_sink = resolve_default_sink_id(cap);
+    bool have_def_links = false;
+    if (def_sink != 0) {
+        for (size_t i = 0; i < cap->n_outputs; i++) {
+            if (node_links_to(cap, cap->outputs[i].id, def_sink)) {
+                have_def_links = true;
+                break;
+            }
+        }
+    }
+
+    uint32_t want_voice_ids[MAX_SUB_STREAMS];
+    const char *want_voice_targets[MAX_SUB_STREAMS];
+    size_t n_want_voice = 0;
+
+    uint32_t want_game_ids[MAX_SUB_STREAMS];
+    const char *want_game_targets[MAX_SUB_STREAMS];
+    size_t n_want_game = 0;
+
+    /* 1. Find voice streams directly feeding default sink (e.g. Discord or streamdeck_voip_out) */
+    bool voice_on_default = false;
+    for (size_t i = 0; i < cap->n_outputs; i++) {
+        OutNodeInfo *o = &cap->outputs[i];
+        if (o->is_self || !o->is_voice) continue;
+        if (!have_def_links || node_links_to(cap, o->id, def_sink)) {
+            voice_on_default = true;
+            if (n_want_voice < MAX_SUB_STREAMS) {
+                want_voice_ids[n_want_voice] = o->id;
+                want_voice_targets[n_want_voice] = o->serial[0] ? o->serial : o->name;
+                n_want_voice++;
+            }
+        }
+    }
+    /* If no voice stream feeds default sink directly (e.g. dedicated headset Chat device), still capture voice apps */
+    if (!voice_on_default) {
+        for (size_t i = 0; i < cap->n_outputs; i++) {
+            OutNodeInfo *o = &cap->outputs[i];
+            if (o->is_self || !o->is_voice) continue;
+            if (n_want_voice < MAX_SUB_STREAMS) {
+                want_voice_ids[n_want_voice] = o->id;
+                want_voice_targets[n_want_voice] = o->serial[0] ? o->serial : o->name;
+                n_want_voice++;
+            }
+        }
+    }
+
+    /* 2. Only when >=1 voice stream exists, also capture clean non-voice Game streams feeding default sink */
+    if (n_want_voice > 0 && have_def_links) {
+        for (size_t i = 0; i < cap->n_outputs; i++) {
+            OutNodeInfo *o = &cap->outputs[i];
+            if (o->is_self || o->is_voice) continue;
+            if (node_links_to(cap, o->id, def_sink)) {
+                if (n_want_game < MAX_SUB_STREAMS) {
+                    want_game_ids[n_want_game] = o->id;
+                    want_game_targets[n_want_game] = o->serial[0] ? o->serial : o->name;
+                    n_want_game++;
+                }
+            }
+        }
+    }
+
+    sync_sub_pool(cap, cap->voice_streams, 1, "Quantize Voice", want_voice_ids, want_voice_targets, n_want_voice);
+    sync_sub_pool(cap, cap->game_streams, 3, "Quantize Game", want_game_ids, want_game_targets, n_want_game);
+
+    int vc = 0, gc = 0;
+    for (size_t s = 0; s < MAX_SUB_STREAMS; s++) {
+        if (cap->voice_streams[s].active) vc++;
+        if (cap->game_streams[s].active) gc++;
+    }
+    cap->active_voice_count = vc;
+    cap->active_game_count = gc;
+}
+
+static int on_meta_property(void *data, uint32_t subject, const char *key, const char *type, const char *value) {
+    (void)subject; (void)type;
+    OcAudioCap *cap = (OcAudioCap *)data;
+    if (key && (strcmp(key, "default.audio.sink") == 0 || strcmp(key, "default.configured.audio.sink") == 0)) {
+        char parsed[256];
+        if (value && parse_json_name(value, parsed, sizeof(parsed))) {
+            snprintf(cap->default_sink_name, sizeof(cap->default_sink_name), "%s", parsed);
+            reconcile_separated_streams(cap);
+        }
+    }
+    return 0;
+}
+
+static const struct pw_metadata_events meta_events = {
+    PW_VERSION_METADATA_EVENTS,
+    .property = on_meta_property,
+};
+
 static void on_cap_global(void *data, uint32_t id, uint32_t permissions,
                           const char *type, uint32_t version, const struct spa_dict *props) {
     (void)permissions; (void)version;
     OcAudioCap *cap = (OcAudioCap *)data;
-    if (!cap->want_voice_sep || !props || strcmp(type, PW_TYPE_INTERFACE_Node) != 0) return;
+    if (!cap->want_voice_sep || !props) return;
 
-    const char *mclass = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
-    if (!mclass || strcmp(mclass, "Stream/Output/Audio") != 0) return;
+    if (strcmp(type, PW_TYPE_INTERFACE_Metadata) == 0) {
+        const char *mname = spa_dict_lookup(props, "metadata.name");
+        if (mname && strcmp(mname, "default") == 0 && !cap->meta) {
+            cap->meta = pw_registry_bind(cap->reg, id, type, PW_VERSION_METADATA, 0);
+            if (cap->meta) {
+                cap->meta_id = id;
+                pw_metadata_add_listener(cap->meta, &cap->meta_listener, &meta_events, cap);
+            }
+        }
+        return;
+    }
 
-    const char *bin = spa_dict_lookup(props, PW_KEY_APP_PROCESS_BINARY);
-    const char *app = spa_dict_lookup(props, PW_KEY_APP_NAME);
-    const char *node_name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
-    if (!is_voice_name(bin) && !is_voice_name(app) && !is_voice_name(node_name)) return;
+    if (strcmp(type, PW_TYPE_INTERFACE_Node) == 0) {
+        const char *mclass = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+        const char *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+        if (!mclass) return;
 
-    /* Connect separate Voice capture stream targeting this voice app node */
-    if (!cap->voice.active) {
-        cap->voice_node_id = id;
-        if (node_name) snprintf(cap->voice_target_name, sizeof(cap->voice_target_name), "%s", node_name);
-        connect_audio_stream(cap, &cap->voice, 1, "OpenClip Voice", false, NULL, id);
+        if (strcmp(mclass, "Audio/Sink") == 0 && name && cap->n_sinks < MAX_TRACKED_NODES) {
+            SinkInfo *si = &cap->sinks[cap->n_sinks++];
+            si->id = id;
+            snprintf(si->name, sizeof(si->name), "%s", name);
+            reconcile_separated_streams(cap);
+        } else if (strcmp(mclass, "Stream/Output/Audio") == 0 && cap->n_outputs < MAX_TRACKED_NODES) {
+            OutNodeInfo *oi = &cap->outputs[cap->n_outputs++];
+            memset(oi, 0, sizeof(*oi));
+            oi->id = id;
+            const char *ser = spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL);
+            if (ser) snprintf(oi->serial, sizeof(oi->serial), "%s", ser);
+            if (name) snprintf(oi->name, sizeof(oi->name), "%s", name);
+            oi->is_self = is_self_props(props);
+            oi->is_voice = !oi->is_self && is_voice_props(props);
+            reconcile_separated_streams(cap);
+        }
+        return;
+    }
+
+    if (strcmp(type, PW_TYPE_INTERFACE_Link) == 0) {
+        const char *out_s = spa_dict_lookup(props, PW_KEY_LINK_OUTPUT_NODE);
+        const char *in_s = spa_dict_lookup(props, PW_KEY_LINK_INPUT_NODE);
+        if (out_s && in_s && cap->n_links < MAX_TRACKED_LINKS) {
+            LinkInfo *li = &cap->links[cap->n_links++];
+            li->id = id;
+            li->out_node = (uint32_t)strtoul(out_s, NULL, 10);
+            li->in_node = (uint32_t)strtoul(in_s, NULL, 10);
+            reconcile_separated_streams(cap);
+        }
     }
 }
 
 static void on_cap_global_remove(void *data, uint32_t id) {
     OcAudioCap *cap = (OcAudioCap *)data;
-    if (cap->voice.active && cap->voice_node_id == id) {
-        if (cap->voice.stream) {
-            pw_stream_destroy(cap->voice.stream);
-            cap->voice.stream = NULL;
+    bool changed = false;
+
+    if (cap->meta && cap->meta_id == id) {
+        spa_hook_remove(&cap->meta_listener);
+        pw_proxy_destroy((struct pw_proxy *)cap->meta);
+        cap->meta = NULL;
+        cap->meta_id = 0;
+    }
+    for (size_t i = 0; i < cap->n_sinks; i++) {
+        if (cap->sinks[i].id == id) {
+            cap->sinks[i] = cap->sinks[--cap->n_sinks];
+            changed = true;
+            break;
         }
-        cap->voice.active = false;
-        cap->voice_node_id = 0;
+    }
+    for (size_t i = 0; i < cap->n_outputs; i++) {
+        if (cap->outputs[i].id == id) {
+            cap->outputs[i] = cap->outputs[--cap->n_outputs];
+            changed = true;
+            break;
+        }
+    }
+    for (size_t i = 0; i < cap->n_links; i++) {
+        if (cap->links[i].id == id) {
+            cap->links[i] = cap->links[--cap->n_links];
+            changed = true;
+            break;
+        }
+    }
+    if (changed) {
+        reconcile_separated_streams(cap);
     }
 }
 
@@ -376,7 +714,7 @@ OcAudioCap *oc_audio_open(
     cap->cb = cb;
     cap->userdata = userdata;
 
-    cap->loop = pw_thread_loop_new("openclip-pw-audio", NULL);
+    cap->loop = pw_thread_loop_new("quantize-pw-audio", NULL);
     if (!cap->loop) { free(cap); return NULL; }
     pw_thread_loop_lock(cap->loop);
     if (pw_thread_loop_start(cap->loop) < 0) {
@@ -398,12 +736,12 @@ OcAudioCap *oc_audio_open(
     }
 
     if (cap->want_desktop) {
-        connect_audio_stream(cap, &cap->desktop, 0, "OpenClip Desktop", true,
-            cap->desktop_dev[0] ? cap->desktop_dev : NULL, PW_ID_ANY);
+        connect_audio_stream(cap, &cap->desktop, 0, 0, "Quantize Desktop", true, false,
+            cap->desktop_dev[0] ? cap->desktop_dev : NULL);
     }
     if (cap->want_mic) {
-        connect_audio_stream(cap, &cap->mic, 2, "OpenClip Mic", false,
-            cap->mic_dev[0] ? cap->mic_dev : NULL, PW_ID_ANY);
+        connect_audio_stream(cap, &cap->mic, 2, 0, "Quantize Mic", false, false,
+            cap->mic_dev[0] ? cap->mic_dev : NULL);
     }
     if (cap->want_voice_sep) {
         cap->reg = pw_core_get_registry(cap->core, PW_VERSION_REGISTRY, 0);
@@ -416,20 +754,33 @@ OcAudioCap *oc_audio_open(
 
 int oc_audio_has_voice(OcAudioCap *cap) {
     if (!cap) return 0;
-    return cap->voice.active ? 1 : 0;
+    return cap->active_voice_count > 0 ? 1 : 0;
+}
+
+int oc_audio_has_game_sep(OcAudioCap *cap) {
+    if (!cap) return 0;
+    return cap->active_game_count > 0 ? 1 : 0;
 }
 
 void oc_audio_close(OcAudioCap *cap) {
     if (!cap) return;
     if (cap->loop) {
         pw_thread_loop_lock(cap->loop);
+        if (cap->meta) {
+            spa_hook_remove(&cap->meta_listener);
+            pw_proxy_destroy((struct pw_proxy *)cap->meta);
+            cap->meta = NULL;
+        }
         if (cap->reg) {
             spa_hook_remove(&cap->reg_listener);
             pw_proxy_destroy((struct pw_proxy *)cap->reg);
         }
-        if (cap->desktop.stream) pw_stream_destroy(cap->desktop.stream);
-        if (cap->voice.stream) pw_stream_destroy(cap->voice.stream);
-        if (cap->mic.stream) pw_stream_destroy(cap->mic.stream);
+        for (size_t s = 0; s < MAX_SUB_STREAMS; s++) {
+            disconnect_audio_stream(&cap->voice_streams[s]);
+            disconnect_audio_stream(&cap->game_streams[s]);
+        }
+        disconnect_audio_stream(&cap->desktop);
+        disconnect_audio_stream(&cap->mic);
         if (cap->core) pw_core_disconnect(cap->core);
         if (cap->ctx) pw_context_destroy(cap->ctx);
         pw_thread_loop_unlock(cap->loop);

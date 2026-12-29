@@ -5,8 +5,11 @@
 #![allow(dead_code)]
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tiny_skia::{
     Color, FillRule, FilterQuality, GradientStop, LinearGradient, Paint, PathBuilder,
     Pixmap, PixmapPaint, PixmapRef, Point, Rect, SpreadMode, Stroke, StrokeDash, LineCap, LineJoin, Transform,
@@ -78,12 +81,25 @@ pub enum Al {
     R,
 }
 
-/// Decoded RGBA image in memory.
+/// Decoded RGBA image in memory (O(1) cheap clone via `Arc` + unique ID for scaled thumbnail caching).
 #[derive(Clone)]
 pub struct Img {
+    pub id: u64,
     pub w: u32,
     pub h: u32,
-    pub px: Vec<u8>, // RGBA straight alpha
+    pub px: Arc<[u8]>, // RGBA straight alpha
+}
+
+impl Img {
+    pub fn new(w: u32, h: u32, px: Vec<u8>) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Img {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            w,
+            h,
+            px: Arc::from(px),
+        }
+    }
 }
 
 /// Cached rasterized glyph alpha bitmap for fast integer blitting.
@@ -95,6 +111,16 @@ struct CachedGlyph {
     alpha: Vec<u8>,
 }
 
+/// Pre-scaled & pre-rounded premultiplied RGBA thumbnail for zero-cost `memcpy` scrolling blits.
+struct ScaledImg {
+    w: i32,
+    h: i32,
+    rad_i: i32,
+    opaque_interior: bool,
+    data: Vec<u8>, // premultiplied RGBA
+    last_use: u64,
+}
+
 pub struct Canvas {
     pub pm: Pixmap,
     pub scale: f32,
@@ -102,10 +128,13 @@ pub struct Canvas {
     font_bold: FontRef<'static>,
     alpha: f32,
     clip: Option<R>,
+    clip_mask_rect: Option<R>,
     clip_mask: Option<tiny_skia::Mask>,
     img_mask: Option<tiny_skia::Mask>,
     glyphs: HashMap<(bool, u16, u16), Option<CachedGlyph>>,
     icon_paths: HashMap<usize, Option<tiny_skia::Path>>,
+    scaled_imgs: HashMap<(u64, u32, u32, u16), ScaledImg>,
+    use_tick: u64,
 }
 
 fn color_of(c: C, mul_a: f32) -> Color {
@@ -152,10 +181,13 @@ impl Canvas {
             font_bold,
             alpha: 1.0,
             clip: None,
+            clip_mask_rect: None,
             clip_mask: None,
             img_mask: None,
             glyphs: HashMap::with_capacity(512),
             icon_paths: HashMap::with_capacity(64),
+            scaled_imgs: HashMap::with_capacity(64),
+            use_tick: 0,
         }
     }
 
@@ -163,32 +195,55 @@ impl Canvas {
         let new_scale = scale.max(0.5);
         if (self.scale - new_scale).abs() > 0.01 {
             self.glyphs.clear();
+            self.scaled_imgs.clear();
         }
         self.scale = new_scale;
         if self.pm.width() != w.max(1) || self.pm.height() != h.max(1) {
             self.pm = Pixmap::new(w.max(1), h.max(1)).unwrap();
             self.clip_mask = None;
+            self.clip_mask_rect = None;
             self.img_mask = None;
         }
     }
 
     pub fn clear(&mut self, c: C) {
-        self.pm.fill(color_of(c, 1.0));
+        let r = ((c.0 >> 16) & 255) as u8;
+        let g = ((c.0 >> 8) & 255) as u8;
+        let b = (c.0 & 255) as u8;
+        let a = (c.1.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let px = if a == 255 {
+            [r, g, b, 255]
+        } else {
+            let au = a as u32;
+            [(r as u32 * au / 255) as u8, (g as u32 * au / 255) as u8, (b as u32 * au / 255) as u8, a]
+        };
+        let packed = u32::from_ne_bytes(px);
+        let data = self.pm.data_mut();
+        // SAFETY: tiny_skia Pixmap pixel buffer is Vec<u8> of 4*w*h bytes; align_to_mut handles alignment safely
+        let (pre, mid, suf) = unsafe { data.align_to_mut::<u32>() };
+        if pre.is_empty() && suf.is_empty() {
+            mid.fill(packed);
+        } else {
+            for ch in data.chunks_exact_mut(4) {
+                ch.copy_from_slice(&px);
+            }
+        }
     }
 
     pub fn set_alpha(&mut self, a: f32) {
         self.alpha = a.clamp(0.0, 1.0);
     }
 
-    /// Set or clear clipping rect — builds/reuses ONE cached `tiny_skia::Mask` instead of allocating per draw call!
+    /// Set or clear clipping rect — reuses the cached `tiny_skia::Mask` across frames whenever the rect is unchanged!
     pub fn set_clip(&mut self, c: Option<R>) {
-        if self.clip == c && (c.is_none() || self.clip_mask.is_some()) {
-            return;
-        }
         self.clip = c;
         let Some(cl) = c else {
             return;
         };
+        if self.clip_mask_rect == Some(cl) && self.clip_mask.is_some() {
+            return;
+        }
+        self.clip_mask_rect = Some(cl);
         let sb = self.sc(cl);
         let (pw, ph) = (self.pm.width(), self.pm.height());
         let mask = self.clip_mask.get_or_insert_with(|| tiny_skia::Mask::new(pw, ph).unwrap());
@@ -210,21 +265,157 @@ impl Canvas {
         r(b.x * self.scale, b.y * self.scale, b.w * self.scale, b.h * self.scale)
     }
 
+    #[inline]
+    fn clip_px(&self) -> (i32, i32, i32, i32) {
+        let pm_w = self.pm.width() as i32;
+        let pm_h = self.pm.height() as i32;
+        match self.clip {
+            Some(cl) => {
+                let sc = self.sc(cl);
+                (
+                    (sc.x.floor() as i32).clamp(0, pm_w),
+                    (sc.y.floor() as i32).clamp(0, pm_h),
+                    (sc.right().ceil() as i32).clamp(0, pm_w),
+                    (sc.bottom().ceil() as i32).clamp(0, pm_h),
+                )
+            }
+            None => (0, 0, pm_w, pm_h),
+        }
+    }
+
+    /// Fast direct-pixel rounded-rect fill (no `PathBuilder`, no `clip_mask` overhead; pure SIMD `fill` on opaque interiors).
     pub fn fill(&mut self, b: R, rad: f32, c: C) {
-        if c.1 * self.alpha <= 0.001 { return; }
+        let ca = ((c.1 * self.alpha).clamp(0.0, 1.0) * 255.0).round() as u32;
+        if ca == 0 || b.w <= 0.0 || b.h <= 0.0 { return; }
         let sb = self.sc(b);
-        if let Some(cl) = self.clip {
-            let sc = self.sc(cl);
-            if sb.right() <= sc.x || sb.x >= sc.right() || sb.bottom() <= sc.y || sb.y >= sc.bottom() {
-                return;
+        let (cx0, cy0, cx1, cy1) = self.clip_px();
+        let ix0 = (sb.x.floor() as i32).max(cx0);
+        let iy0 = (sb.y.floor() as i32).max(cy0);
+        let ix1 = (sb.right().ceil() as i32).min(cx1);
+        let iy1 = (sb.bottom().ceil() as i32).min(cy1);
+        if ix1 <= ix0 || iy1 <= iy0 { return; }
+
+        let cr = ((c.0 >> 16) & 255) as u32;
+        let cg = ((c.0 >> 8) & 255) as u32;
+        let cb = (c.0 & 255) as u32;
+        let rad = (rad * self.scale).min(sb.w * 0.5).min(sb.h * 0.5).max(0.0);
+
+        let pm_w = self.pm.width() as usize;
+        let data = self.pm.data_mut();
+        let x0 = sb.x;
+        let y0 = sb.y;
+        let x1 = sb.right();
+        let y1 = sb.bottom();
+
+        let solid_px = [cr as u8, cg as u8, cb as u8, 255u8];
+        let solid_u32 = u32::from_ne_bytes(solid_px);
+
+        let inner_x0 = (x0 + 0.5).ceil() as i32;
+        let inner_x1 = (x1 - 0.5).floor() as i32;
+        let inner_y0 = (y0 + 0.5).ceil() as i32;
+        let inner_y1 = (y1 - 0.5).floor() as i32;
+
+        let mid_x0 = (x0 + rad + 0.5).ceil() as i32;
+        let mid_x1 = (x1 - rad - 0.5).floor() as i32;
+        let mid_y0 = (y0 + rad + 0.5).ceil() as i32;
+        let mid_y1 = (y1 - rad - 0.5).floor() as i32;
+
+        #[inline(always)]
+        fn fill_span(row: &mut [u8], x_a: i32, x_b: i32, cr: u32, cg: u32, cb: u32, ca: u32, solid_u32: u32, solid_px: [u8; 4]) {
+            if x_b <= x_a { return; }
+            let slice = &mut row[x_a as usize * 4..x_b as usize * 4];
+            if ca == 255 {
+                let (pre, mid, suf) = unsafe { slice.align_to_mut::<u32>() };
+                if pre.is_empty() && suf.is_empty() {
+                    mid.fill(solid_u32);
+                } else {
+                    for p in slice.chunks_exact_mut(4) { p.copy_from_slice(&solid_px); }
+                }
+            } else {
+                let inv = 255 - ca;
+                let r_pm = cr * ca;
+                let g_pm = cg * ca;
+                let b_pm = cb * ca;
+                let a_pm = 255 * ca;
+                for p in slice.chunks_exact_mut(4) {
+                    p[0] = ((r_pm + p[0] as u32 * inv + 127) / 255) as u8;
+                    p[1] = ((g_pm + p[1] as u32 * inv + 127) / 255) as u8;
+                    p[2] = ((b_pm + p[2] as u32 * inv + 127) / 255) as u8;
+                    p[3] = ((a_pm + p[3] as u32 * inv + 127) / 255) as u8;
+                }
             }
         }
-        let Some(path) = rounded_rect_path(sb, rad * self.scale) else { return };
-        let mut paint = Paint::default();
-        paint.set_color(color_of(c, self.alpha));
-        paint.anti_alias = true;
-        let mask = if self.clip.is_some() { self.clip_mask.as_ref() } else { None };
-        self.pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask);
+
+        #[inline(always)]
+        fn blend_px(row: &mut [u8], x: i32, cr: u32, cg: u32, cb: u32, a: u32) {
+            let idx = x as usize * 4;
+            if a == 255 {
+                row[idx] = cr as u8;
+                row[idx + 1] = cg as u8;
+                row[idx + 2] = cb as u8;
+                row[idx + 3] = 255;
+            } else if a > 0 {
+                let inv = 255 - a;
+                row[idx]     = ((cr * a + row[idx] as u32 * inv + 127) / 255) as u8;
+                row[idx + 1] = ((cg * a + row[idx + 1] as u32 * inv + 127) / 255) as u8;
+                row[idx + 2] = ((cb * a + row[idx + 2] as u32 * inv + 127) / 255) as u8;
+                row[idx + 3] = ((255 * a + row[idx + 3] as u32 * inv + 127) / 255) as u8;
+            }
+        }
+
+        for y in iy0..iy1 {
+            let row = &mut data[y as usize * pm_w * 4..(y as usize + 1) * pm_w * 4];
+            if y >= mid_y0 && y < mid_y1 {
+                // Fast interior band: full width solid fill + at most 1px AA on left/right
+                let sx0 = inner_x0.clamp(ix0, ix1);
+                let sx1 = inner_x1.clamp(sx0, ix1);
+                fill_span(row, sx0, sx1, cr, cg, cb, ca, solid_u32, solid_px);
+                for x in ix0..sx0 {
+                    let cov = (x as f32 + 1.0 - x0).clamp(0.0, 1.0) * (x1 - x as f32).clamp(0.0, 1.0);
+                    let a = (ca as f32 * cov + 0.5) as u32;
+                    blend_px(row, x, cr, cg, cb, a);
+                }
+                for x in sx1..ix1 {
+                    let cov = (x as f32 + 1.0 - x0).clamp(0.0, 1.0) * (x1 - x as f32).clamp(0.0, 1.0);
+                    let a = (ca as f32 * cov + 0.5) as u32;
+                    blend_px(row, x, cr, cg, cb, a);
+                }
+            } else {
+                // Top / bottom rounded corner band
+                let py = y as f32 + 0.5;
+                let dy = (y0 + rad - py).max(0.0).max(py - (y1 - rad));
+                let y_edge_cov = if y >= inner_y0 && y < inner_y1 {
+                    1.0
+                } else {
+                    (y as f32 + 1.0 - y0).clamp(0.0, 1.0).min((y1 - y as f32).clamp(0.0, 1.0))
+                };
+                let sx0 = mid_x0.clamp(ix0, ix1);
+                let sx1 = mid_x1.clamp(sx0, ix1);
+                if y_edge_cov >= 0.999 {
+                    fill_span(row, sx0, sx1, cr, cg, cb, ca, solid_u32, solid_px);
+                } else {
+                    let a = (ca as f32 * y_edge_cov + 0.5) as u32;
+                    if a > 0 {
+                        fill_span(row, sx0, sx1, cr, cg, cb, a, solid_u32, solid_px);
+                    }
+                }
+                let dy2 = dy * dy;
+                for x in (ix0..sx0).chain(sx1..ix1) {
+                    let px = x as f32 + 0.5;
+                    let dx = (x0 + rad - px).max(0.0).max(px - (x1 - rad));
+                    let dist = if rad > 0.01 {
+                        (dx * dx + dy2).sqrt() - rad
+                    } else {
+                        dx.max(dy)
+                    };
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    let a = (ca as f32 * cov + 0.5) as u32;
+                    if a > 0 {
+                        blend_px(row, x, cr, cg, cb, a);
+                    }
+                }
+            }
+        }
     }
 
     pub fn fill_v(&mut self, b: R, rad: f32, top: C, bot: C) {
@@ -247,22 +438,107 @@ impl Canvas {
         self.pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask);
     }
 
+    /// Fast direct-pixel rounded-rect border (no `PathBuilder`/`stroke_path` overhead on cards & buttons).
     pub fn ring(&mut self, b: R, rad: f32, c: C, w: f32) {
-        if c.1 * self.alpha <= 0.001 { return; }
+        let ca = ((c.1 * self.alpha).clamp(0.0, 1.0) * 255.0).round() as u32;
+        if ca == 0 || b.w <= 0.0 || b.h <= 0.0 { return; }
         let sb = self.sc(b);
-        if let Some(cl) = self.clip {
-            let sc = self.sc(cl);
-            if sb.right() <= sc.x || sb.x >= sc.right() || sb.bottom() <= sc.y || sb.y >= sc.bottom() {
-                return;
+        let sw = (w * self.scale).max(1.0);
+        let hw = sw * 0.5;
+        let (cx0, cy0, cx1, cy1) = self.clip_px();
+        let ix0 = ((sb.x - hw).floor() as i32).max(cx0);
+        let iy0 = ((sb.y - hw).floor() as i32).max(cy0);
+        let ix1 = ((sb.right() + hw).ceil() as i32).min(cx1);
+        let iy1 = ((sb.bottom() + hw).ceil() as i32).min(cy1);
+        if ix1 <= ix0 || iy1 <= iy0 { return; }
+
+        let cr = ((c.0 >> 16) & 255) as u32;
+        let cg = ((c.0 >> 8) & 255) as u32;
+        let cb = (c.0 & 255) as u32;
+        let rad = (rad * self.scale).min(sb.w * 0.5).min(sb.h * 0.5).max(0.0);
+
+        let pm_w = self.pm.width() as usize;
+        let data = self.pm.data_mut();
+        let x0 = sb.x;
+        let y0 = sb.y;
+        let x1 = sb.right();
+        let y1 = sb.bottom();
+
+        let mid_x0 = (x0 + rad + hw + 1.0).ceil() as i32;
+        let mid_x1 = (x1 - rad - hw - 1.0).floor() as i32;
+        let mid_y0 = (y0 + rad + hw + 1.0).ceil() as i32;
+        let mid_y1 = (y1 - rad - hw - 1.0).floor() as i32;
+        let left_end = ((x0 + hw + 1.0).ceil() as i32).min(ix1);
+        let right_start = ((x1 - hw - 1.0).floor() as i32).max(ix0);
+
+        #[inline(always)]
+        fn blend_px(row: &mut [u8], x: i32, cr: u32, cg: u32, cb: u32, a: u32) {
+            let idx = x as usize * 4;
+            let inv = 255 - a;
+            row[idx]     = ((cr * a + row[idx] as u32 * inv + 127) / 255) as u8;
+            row[idx + 1] = ((cg * a + row[idx + 1] as u32 * inv + 127) / 255) as u8;
+            row[idx + 2] = ((cb * a + row[idx + 2] as u32 * inv + 127) / 255) as u8;
+            row[idx + 3] = ((255 * a + row[idx + 3] as u32 * inv + 127) / 255) as u8;
+        }
+
+        for y in iy0..iy1 {
+            let row = &mut data[y as usize * pm_w * 4..(y as usize + 1) * pm_w * 4];
+            let py = y as f32 + 0.5;
+            if y >= mid_y0 && y < mid_y1 {
+                // Only left and right vertical border strips (skip entire hollow interior!)
+                for x in ix0..left_end {
+                    let px = x as f32 + 0.5;
+                    let cov = (hw + 0.5 - (px - x0).abs()).clamp(0.0, 1.0);
+                    let a = (ca as f32 * cov + 0.5) as u32;
+                    if a > 0 { blend_px(row, x, cr, cg, cb, a); }
+                }
+                for x in right_start.max(left_end)..ix1 {
+                    let px = x as f32 + 0.5;
+                    let cov = (hw + 0.5 - (px - x1).abs()).clamp(0.0, 1.0);
+                    let a = (ca as f32 * cov + 0.5) as u32;
+                    if a > 0 { blend_px(row, x, cr, cg, cb, a); }
+                }
+            } else {
+                // Top/bottom edge + corners; skip hollow interior between top & bottom strokes!
+                let dy_top = (py - y0).abs();
+                let dy_bot = (py - y1).abs();
+                let h_cov = (hw + 0.5 - dy_top.min(dy_bot)).clamp(0.0, 1.0);
+                let sx0 = mid_x0.clamp(ix0, ix1);
+                let sx1 = mid_x1.clamp(sx0, ix1);
+                if h_cov > 0.004 && sx1 > sx0 {
+                    let a = (ca as f32 * h_cov + 0.5) as u32;
+                    if a > 0 {
+                        let inv = 255 - a;
+                        let r_pm = cr * a;
+                        let g_pm = cg * a;
+                        let b_pm = cb * a;
+                        let a_pm = 255 * a;
+                        for p in row[sx0 as usize * 4..sx1 as usize * 4].chunks_exact_mut(4) {
+                            p[0] = ((r_pm + p[0] as u32 * inv + 127) / 255) as u8;
+                            p[1] = ((g_pm + p[1] as u32 * inv + 127) / 255) as u8;
+                            p[2] = ((b_pm + p[2] as u32 * inv + 127) / 255) as u8;
+                            p[3] = ((a_pm + p[3] as u32 * inv + 127) / 255) as u8;
+                        }
+                    }
+                }
+                let dy = (y0 + rad - py).max(0.0).max(py - (y1 - rad));
+                let dy2 = dy * dy;
+                for x in (ix0..sx0).chain(sx1..ix1) {
+                    let px = x as f32 + 0.5;
+                    let dx = (x0 + rad - px).max(0.0).max(px - (x1 - rad));
+                    let sd = if rad > 0.01 {
+                        (dx * dx + dy2).sqrt() - rad
+                    } else {
+                        let ox = (x0 - px).max(px - x1);
+                        let oy = (y0 - py).max(py - y1);
+                        ox.max(oy)
+                    };
+                    let cov = (hw + 0.5 - sd.abs()).clamp(0.0, 1.0);
+                    let a = (ca as f32 * cov + 0.5) as u32;
+                    if a > 0 { blend_px(row, x, cr, cg, cb, a); }
+                }
             }
         }
-        let Some(path) = rounded_rect_path(sb, rad * self.scale) else { return };
-        let mut paint = Paint::default();
-        paint.set_color(color_of(c, self.alpha));
-        paint.anti_alias = true;
-        let stroke = Stroke { width: (w * self.scale).max(1.0), ..Default::default() };
-        let mask = if self.clip.is_some() { self.clip_mask.as_ref() } else { None };
-        self.pm.stroke_path(&path, &paint, &stroke, Transform::identity(), mask);
     }
 
     pub fn edge(&mut self, b: R, rad: f32, top: C, bot: C) {
@@ -347,37 +623,198 @@ impl Canvas {
         }
     }
 
-    /// Draw an RGBA image scaled & rounded into `b` without per-frame full-screen mask allocations.
+    /// Draw an RGBA image scaled & rounded into `b`.
+    /// Thumbnails & logos are pre-scaled & pre-rounded once into `self.scaled_imgs` so scrolling is a pure `memcpy` row blit!
     pub fn image(&mut self, img: &Img, b: R, rad: f32) {
         if img.w == 0 || img.h == 0 || b.w <= 0.0 || b.h <= 0.0 {
             return;
         }
         let sb = self.sc(b);
-        if let Some(cl) = self.clip {
-            let sc = self.sc(cl);
-            if sb.right() <= sc.x || sb.x >= sc.right() || sb.bottom() <= sc.y || sb.y >= sc.bottom() {
+        let (cx0, cy0, cx1, cy1) = self.clip_px();
+        let ox = sb.x.round() as i32;
+        let oy = sb.y.round() as i32;
+        let dw = sb.w.round().max(1.0) as u32;
+        let dh = sb.h.round().max(1.0) as u32;
+        if ox + dw as i32 <= cx0 || ox >= cx1 || oy + dh as i32 <= cy0 || oy >= cy1 {
+            return;
+        }
+
+        let sc_rad = (rad * self.scale).min(dw as f32 * 0.5).min(dh as f32 * 0.5).max(0.0);
+
+        // Fast cached path for thumbnails, strip frames, and icons (eliminates per-frame bilinear scaling & mask rasterization)
+        if dw <= 1024 && dh <= 680 {
+            self.use_tick = self.use_tick.wrapping_add(1);
+            let tick = self.use_tick;
+            let key = (img.id, dw, dh, (sc_rad * 4.0).round() as u16);
+            if !self.scaled_imgs.contains_key(&key) {
+                if self.scaled_imgs.len() >= 96 {
+                    // Evict least-recently-used half to keep RAM bounded
+                    let mut ticks: Vec<u64> = self.scaled_imgs.values().map(|v| v.last_use).collect();
+                    ticks.sort_unstable();
+                    let cut = ticks[ticks.len() / 2];
+                    self.scaled_imgs.retain(|_, v| v.last_use > cut);
+                }
+                let has_alpha = img.px.chunks_exact(4).take(64).any(|p| p[3] < 255)
+                    || img.px.last().is_some_and(|&a| a < 255);
+                let premul_owned;
+                let src_bytes: &[u8] = if has_alpha {
+                    let mut p = img.px.to_vec();
+                    for px in p.chunks_exact_mut(4) {
+                        let a = px[3] as u32;
+                        if a < 255 {
+                            px[0] = (px[0] as u32 * a / 255) as u8;
+                            px[1] = (px[1] as u32 * a / 255) as u8;
+                            px[2] = (px[2] as u32 * a / 255) as u8;
+                        }
+                    }
+                    premul_owned = p;
+                    &premul_owned
+                } else {
+                    &img.px
+                };
+                if let (Some(src), Some(mut tmp)) = (PixmapRef::from_bytes(src_bytes, img.w, img.h), Pixmap::new(dw, dh)) {
+                    let tf = Transform::from_scale(dw as f32 / img.w as f32, dh as f32 / img.h as f32);
+                    let paint = PixmapPaint { opacity: 1.0, quality: FilterQuality::Bilinear, ..Default::default() };
+                    tmp.draw_pixmap(0, 0, src, &paint, tf, None);
+                    let mut buf = tmp.take();
+                    let rad_i = (sc_rad.ceil() as i32).min(dw as i32 / 2).min(dh as i32 / 2);
+                    if sc_rad > 0.5 && rad_i > 0 {
+                        // Bake smooth AA rounded corners directly into the cached premultiplied alpha
+                        let fw = dw as f32;
+                        let fh = dh as f32;
+                        let dw_u = dw as usize;
+                        for y in (0..rad_i).chain((dh as i32 - rad_i)..dh as i32) {
+                            let py = y as f32 + 0.5;
+                            let dy = (sc_rad - py).max(0.0).max(py - (fh - sc_rad));
+                            let dy2 = dy * dy;
+                            let row = y as usize * dw_u;
+                            for x in (0..rad_i).chain((dw as i32 - rad_i)..dw as i32) {
+                                let px = x as f32 + 0.5;
+                                let dx = (sc_rad - px).max(0.0).max(px - (fw - sc_rad));
+                                let dist = (dx * dx + dy2).sqrt() - sc_rad;
+                                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                                let idx = (row + x as usize) * 4;
+                                if cov <= 0.001 {
+                                    buf[idx..idx + 4].fill(0);
+                                } else if cov < 0.999 {
+                                    let m = (cov * 255.0 + 0.5) as u32;
+                                    buf[idx]     = ((buf[idx] as u32 * m + 127) / 255) as u8;
+                                    buf[idx + 1] = ((buf[idx + 1] as u32 * m + 127) / 255) as u8;
+                                    buf[idx + 2] = ((buf[idx + 2] as u32 * m + 127) / 255) as u8;
+                                    buf[idx + 3] = ((buf[idx + 3] as u32 * m + 127) / 255) as u8;
+                                }
+                            }
+                        }
+                    }
+                    self.scaled_imgs.insert(
+                        key,
+                        ScaledImg {
+                            w: dw as i32,
+                            h: dh as i32,
+                            rad_i,
+                            opaque_interior: !has_alpha,
+                            data: buf,
+                            last_use: tick,
+                        },
+                    );
+                }
+            }
+
+            if let Some(cached) = self.scaled_imgs.get_mut(&key) {
+                cached.last_use = tick;
+                let y_start = (cy0 - oy).max(0);
+                let y_end = (cy1 - oy).min(cached.h);
+                let x_start = (cx0 - ox).max(0);
+                let x_end = (cx1 - ox).min(cached.w);
+                if y_end <= y_start || x_end <= x_start {
+                    return;
+                }
+                let pm_w = self.pm.width() as usize;
+                let dst = self.pm.data_mut();
+                let src = &cached.data;
+                let sw = cached.w as usize;
+                let rad_i = cached.rad_i;
+                let full_alpha = self.alpha >= 0.999;
+
+                #[inline(always)]
+                fn blend_premul_span(dst_row: &mut [u8], src_row: &[u8], ox: i32, xa: i32, xb: i32) {
+                    if xb <= xa { return; }
+                    for x in xa..xb {
+                        let si = x as usize * 4;
+                        let sa = src_row[si + 3] as u32;
+                        if sa == 0 { continue; }
+                        let di = (ox + x) as usize * 4;
+                        if sa == 255 {
+                            dst_row[di..di + 4].copy_from_slice(&src_row[si..si + 4]);
+                        } else {
+                            let inv = 255 - sa;
+                            dst_row[di]     = (src_row[si] as u32 + (dst_row[di] as u32 * inv + 127) / 255).min(255) as u8;
+                            dst_row[di + 1] = (src_row[si + 1] as u32 + (dst_row[di + 1] as u32 * inv + 127) / 255).min(255) as u8;
+                            dst_row[di + 2] = (src_row[si + 2] as u32 + (dst_row[di + 2] as u32 * inv + 127) / 255).min(255) as u8;
+                            dst_row[di + 3] = (sa + (dst_row[di + 3] as u32 * inv + 127) / 255).min(255) as u8;
+                        }
+                    }
+                }
+
+                if full_alpha && cached.opaque_interior {
+                    let mid_xa = rad_i.clamp(x_start, x_end);
+                    let mid_xb = (cached.w - rad_i).clamp(mid_xa, x_end);
+                    for sy in y_start..y_end {
+                        let dy = (oy + sy) as usize;
+                        let src_row = &src[sy as usize * sw * 4..(sy as usize + 1) * sw * 4];
+                        let dst_row = &mut dst[dy * pm_w * 4..(dy + 1) * pm_w * 4];
+                        if sy >= rad_i && sy < cached.h - rad_i {
+                            // 100% pure memcpy!
+                            let s0 = x_start as usize * 4;
+                            let s1 = x_end as usize * 4;
+                            let d0 = (ox + x_start) as usize * 4;
+                            let d1 = (ox + x_end) as usize * 4;
+                            dst_row[d0..d1].copy_from_slice(&src_row[s0..s1]);
+                        } else {
+                            // Corner row: memcpy center span + blend only corner pixels
+                            if mid_xb > mid_xa {
+                                let s0 = mid_xa as usize * 4;
+                                let s1 = mid_xb as usize * 4;
+                                let d0 = (ox + mid_xa) as usize * 4;
+                                let d1 = (ox + mid_xb) as usize * 4;
+                                dst_row[d0..d1].copy_from_slice(&src_row[s0..s1]);
+                            }
+                            blend_premul_span(dst_row, src_row, ox, x_start, mid_xa);
+                            blend_premul_span(dst_row, src_row, ox, mid_xb, x_end);
+                        }
+                    }
+                } else {
+                    let alpha_u = (self.alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                    for sy in y_start..y_end {
+                        let dy = (oy + sy) as usize;
+                        let src_row = &src[sy as usize * sw * 4..(sy as usize + 1) * sw * 4];
+                        let dst_row = &mut dst[dy * pm_w * 4..(dy + 1) * pm_w * 4];
+                        if full_alpha {
+                            blend_premul_span(dst_row, src_row, ox, x_start, x_end);
+                        } else {
+                            for x in x_start..x_end {
+                                let si = x as usize * 4;
+                                let sa = (src_row[si + 3] as u32 * alpha_u + 127) / 255;
+                                if sa == 0 { continue; }
+                                let di = (ox + x) as usize * 4;
+                                let inv = 255 - sa;
+                                let sr = (src_row[si] as u32 * alpha_u + 127) / 255;
+                                let sg = (src_row[si + 1] as u32 * alpha_u + 127) / 255;
+                                let sb_c = (src_row[si + 2] as u32 * alpha_u + 127) / 255;
+                                dst_row[di]     = (sr + (dst_row[di] as u32 * inv + 127) / 255).min(255) as u8;
+                                dst_row[di + 1] = (sg + (dst_row[di + 1] as u32 * inv + 127) / 255).min(255) as u8;
+                                dst_row[di + 2] = (sb_c + (dst_row[di + 2] as u32 * inv + 127) / 255).min(255) as u8;
+                                dst_row[di + 3] = (sa + (dst_row[di + 3] as u32 * inv + 127) / 255).min(255) as u8;
+                            }
+                        }
+                    }
+                }
                 return;
             }
         }
-        let has_alpha = img.px.chunks_exact(4).take(64).any(|p| p[3] < 255)
-            || img.px.last().is_some_and(|&a| a < 255);
-        let premul_owned;
-        let src_bytes: &[u8] = if has_alpha {
-            let mut p = img.px.clone();
-            for px in p.chunks_exact_mut(4) {
-                let a = px[3] as u32;
-                if a < 255 {
-                    px[0] = (px[0] as u32 * a / 255) as u8;
-                    px[1] = (px[1] as u32 * a / 255) as u8;
-                    px[2] = (px[2] as u32 * a / 255) as u8;
-                }
-            }
-            premul_owned = p;
-            &premul_owned
-        } else {
-            &img.px
-        };
-        let Some(src) = PixmapRef::from_bytes(src_bytes, img.w, img.h) else { return };
+
+        // Large live video frame path (Viewer / Editor playback)
+        let Some(src) = PixmapRef::from_bytes(&img.px, img.w, img.h) else { return };
         let sx = sb.w / img.w as f32;
         let sy = sb.h / img.h as f32;
         let tf = Transform::from_scale(sx, sy).post_translate(sb.x, sb.y);
@@ -386,14 +823,13 @@ impl Canvas {
             quality: FilterQuality::Bilinear,
             ..Default::default()
         };
-        if rad <= 0.5 {
+        if sc_rad <= 0.5 {
             let mask = if self.clip.is_some() { self.clip_mask.as_ref() } else { None };
             self.pm.draw_pixmap(0, 0, src, &paint, tf, mask);
             return;
         }
         let (pw, ph) = (self.pm.width(), self.pm.height());
         let sc_clip = self.clip.map(|cl| self.sc(cl));
-        let sc_rad = rad * self.scale;
         let mask = self.img_mask.get_or_insert_with(|| tiny_skia::Mask::new(pw, ph).unwrap());
         let x0 = (sb.x.floor() as i32 - 2).clamp(0, pw as i32) as usize;
         let y0 = (sb.y.floor() as i32 - 2).clamp(0, ph as i32) as usize;
@@ -409,12 +845,12 @@ impl Canvas {
         if let Some(p) = rounded_rect_path(sb, sc_rad) {
             mask.fill_path(&p, FillRule::Winding, true, Transform::identity());
             if let Some(sc) = sc_clip {
-                let cy0 = (sc.y.floor() as i32).clamp(0, ph as i32) as usize;
-                let cy1 = (sc.bottom().ceil() as i32).clamp(0, ph as i32) as usize;
+                let cy0_u = (sc.y.floor() as i32).clamp(0, ph as i32) as usize;
+                let cy1_u = (sc.bottom().ceil() as i32).clamp(0, ph as i32) as usize;
                 let mdata = mask.data_mut();
                 let pw_u = pw as usize;
                 for y in y0..y1 {
-                    if y < cy0 || y >= cy1 {
+                    if y < cy0_u || y >= cy1_u {
                         mdata[y * pw_u + x0..y * pw_u + x1].fill(0);
                     }
                 }
@@ -487,23 +923,29 @@ impl Canvas {
             }
             w
         };
-        let mut display = text.to_string();
-        let mut tw = measure_px(&display);
-        if tw > max_w && max_w > 12.0 {
+        let mut tw = measure_px(text);
+        let display: Cow<'_, str> = if tw > max_w && max_w > 12.0 {
             let ell = "…";
             let ew = measure_px(ell);
-            let mut chars: Vec<char> = display.chars().collect();
-            while !chars.is_empty() {
-                chars.pop();
-                let cand: String = chars.iter().collect();
-                let cw = measure_px(&cand) + ew;
-                if cw <= max_w {
-                    display = format!("{cand}{ell}");
-                    tw = cw;
+            let limit = (max_w - ew).max(0.0);
+            let mut acc = 0.0f32;
+            let mut prev = None;
+            let mut cut_byte = 0usize;
+            for (bi, ch) in text.char_indices() {
+                let g = font.glyph_id(ch);
+                let step = prev.map_or(0.0, |p| scaled.kern(p, g)) + scaled.h_advance(g);
+                if acc + step > limit {
                     break;
                 }
+                acc += step;
+                cut_byte = bi + ch.len_utf8();
+                prev = Some(g);
             }
-        }
+            tw = acc + ew;
+            Cow::Owned(format!("{}{ell}", &text[..cut_byte]))
+        } else {
+            Cow::Borrowed(text)
+        };
 
         let mut pen_x = match align {
             Al::L => sb.x,
@@ -667,9 +1109,13 @@ impl Canvas {
     }
 
     /// Convert tiny-skia RGBA buffer into softbuffer XRGB `u32` pixels (`0x00RRGGBB`).
+    /// Tight equal-length slice loop auto-vectorizes cleanly with AVX2/AVX-512 under `opt-level = 3`.
     pub fn blit_to_xrgb(&self, dst: &mut [u32]) {
         let src = self.pm.data();
-        for (out, px) in dst.iter_mut().zip(src.chunks_exact(4)) {
+        let n = dst.len().min(src.len() / 4);
+        let dst_n = &mut dst[..n];
+        let src_n = &src[..n * 4];
+        for (out, px) in dst_n.iter_mut().zip(src_n.chunks_exact(4)) {
             *out = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
         }
     }

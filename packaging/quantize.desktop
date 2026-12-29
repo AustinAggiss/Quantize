@@ -1,20 +1,20 @@
 [Desktop Entry]
 Type=Application
-Name=OpenClip
+Name=Quantize
 GenericName=Game Clipping & Replay Buffer
 Comment=Lightweight native replay buffer, continuous recorder, and lossless clip editor
-Exec=openclip --ui
-Icon=openclip
+Exec=quantize --ui
+Icon=quantize
 Terminal=false
 Categories=AudioVideo;Video;Recorder;
-Keywords=clip;replay;shadowplay;record;screen;nvenc;vaapi;pipewire;
-StartupWMClass=openclip
+Keywords=clip;replay;shadowplay;record;screen;nvenc;vaapi;pipewire;quantize;
+StartupWMClass=quantize
 Actions=StartDaemon;SaveClip;
 
 [Desktop Action StartDaemon]
 Name=Start Background Recorder
-Exec=openclip
+Exec=quantize
 
 [Desktop Action SaveClip]
 Name=Save Replay Clip
-Exec=openclip --save
+Exec=quantize --save

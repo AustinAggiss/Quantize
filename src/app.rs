@@ -15,11 +15,29 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+static CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+/// Reap any exited child processes spawned by the daemon so they never linger as `<defunct>` zombies.
+fn reap_children() {
+    if let Ok(mut list) = CHILDREN.lock() {
+        list.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+    }
+}
+
+fn spawn_reaped(cmd: &mut Command) {
+    reap_children();
+    if let Ok(child) = cmd.spawn() {
+        if let Ok(mut list) = CHILDREN.lock() {
+            list.push(child);
+        }
+    }
+}
 
 pub const PAUSED: isize = 4;
 
@@ -86,11 +104,11 @@ pub fn runtime_dir() -> PathBuf {
 }
 
 pub fn socket_path() -> PathBuf {
-    runtime_dir().join("openclip.sock")
+    runtime_dir().join("quantize.sock")
 }
 
 fn lock_path() -> PathBuf {
-    runtime_dir().join("openclip.lock")
+    runtime_dir().join("quantize.lock")
 }
 
 /// Send a one-way IPC command to the running daemon.
@@ -127,7 +145,7 @@ fn autostart_path() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .unwrap_or_else(|| PathBuf::from("."));
-    cfg.join("autostart").join("openclip.desktop")
+    cfg.join("autostart").join("quantize.desktop")
 }
 
 pub fn autostart_is_on() -> bool {
@@ -137,9 +155,9 @@ pub fn autostart_is_on() -> bool {
 pub fn set_autostart(on: bool) {
     let p = autostart_path();
     if on {
-        let exe = launch_exe().unwrap_or_else(|_| PathBuf::from("openclip"));
+        let exe = launch_exe().unwrap_or_else(|_| PathBuf::from("quantize"));
         let content = format!(
-            "[Desktop Entry]\nType=Application\nName=OpenClip\nComment=Instant replay clipper\nExec=\"{}\"\nIcon=openclip\nTerminal=false\nCategories=AudioVideo;Recorder;\nX-GNOME-Autostart-enabled=true\n",
+            "[Desktop Entry]\nType=Application\nName=Quantize\nComment=Instant replay clipper\nExec=\"{}\"\nIcon=quantize\nTerminal=false\nCategories=AudioVideo;Recorder;\nX-GNOME-Autostart-enabled=true\n",
             exe.display()
         );
         let _ = crate::settings::write_whole(&p, &content);
@@ -174,18 +192,18 @@ fn popup(kind: &str, arg: Option<&str>, screen: &str) {
         if let Some(a) = arg {
             c.arg(a);
         }
-        let _ = c.spawn();
+        spawn_reaped(&mut c);
     }
 }
 
 fn open_folder(folder: &std::path::Path) {
     let _ = std::fs::create_dir_all(folder);
-    let _ = Command::new("xdg-open").arg(folder).spawn();
+    spawn_reaped(Command::new("xdg-open").arg(folder));
 }
 
 pub fn open_ui(extra: &[&str]) {
     if let Ok(exe) = exe() {
-        let _ = Command::new(exe).arg("--ui").args(extra).spawn();
+        spawn_reaped(Command::new(exe).arg("--ui").args(extra));
     }
 }
 
@@ -546,7 +564,7 @@ impl Daemon {
             if cover.is_empty() && !self.no_cover.contains(&g.name) {
                 self.no_cover.push(g.name.clone());
                 if let Ok(exe) = exe() {
-                    let _ = Command::new(exe).args(["--cover", &g.name, &g.exe]).spawn();
+                    spawn_reaped(Command::new(exe).args(["--cover", &g.name, &g.exe]));
                 }
             }
             let p = crate::discord::Playing { game: g.name.clone(), since: g.since, cover };
@@ -609,7 +627,7 @@ fn start_ipc_server(tx: Sender<DaemonEvent>, quit: Arc<AtomicBool>) {
     });
 }
 
-/// Main daemon entry point (`openclip [--again] [--paused]`).
+/// Main daemon entry point (`quantize [--again] [--paused]`).
 pub fn run(again: bool, paused: bool) {
     // Single-instance check via flock
     let lock_f = match File::options().read(true).write(true).create(true).open(lock_path()) {
@@ -706,7 +724,7 @@ pub fn run(again: bool, paused: bool) {
                         popup("saved", Some(&p.to_string_lossy()), &d.settings.screen);
                         if d.settings.limit_gb > 0 {
                             if let Ok(exe) = exe() {
-                                let _ = Command::new(exe).arg("--tidy").spawn();
+                                spawn_reaped(Command::new(exe).arg("--tidy"));
                             }
                         }
                     } else {
@@ -802,9 +820,10 @@ pub fn run(again: bool, paused: bool) {
             }
         }
 
-        // 2-second watchdog, game watcher, Discord RPC, and daily update check
+        // 2-second watchdog, child reaping, game watcher, Discord RPC, and daily update check
         if last_tick.elapsed() >= Duration::from_secs(2) {
             last_tick = Instant::now();
+            reap_children();
             d.watch.look((d.settings.longest() as usize / 2).max(1));
             *d.shared.film_game.lock().unwrap() = d.watch.playing.as_ref().map(|g| g.name.clone());
             d.sync_discord();
@@ -840,7 +859,7 @@ pub fn run(again: bool, paused: bool) {
                     first_update_done = true;
                     last_update = Instant::now();
                     if let Ok(exe) = exe() {
-                        let _ = Command::new(exe).arg("--update").spawn();
+                        spawn_reaped(Command::new(exe).arg("--update"));
                     }
                 }
             }
@@ -853,6 +872,7 @@ pub fn run(again: bool, paused: bool) {
     }
     d.stop_recorder();
     recorder::wait_for_saves(Duration::from_secs(10));
+    reap_children();
     unsafe {
         oc_kde_stop(d.kde);
         drop(Box::from_raw(tx_ptr as *mut Sender<DaemonEvent>));

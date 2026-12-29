@@ -1,6 +1,6 @@
-//! Custom tray popup menu (`openclip --tray`).
+//! Custom tray popup menu (`quantize --tray`).
 //! Note: On KDE Plasma 6, right-clicking the StatusNotifierItem tray icon natively renders
-//! the full 7-item DBusMenu exported by `kde_dbus.c`. Running `openclip --tray` also provides
+//! the full 7-item DBusMenu exported by `kde_dbus.c`. Running `quantize --tray` also provides
 //! direct status/command access.
 
 #![allow(dead_code)]
@@ -20,7 +20,7 @@ pub fn run() {
         2 => format!("Replay is on ({})", s.keys_text()),
         app::PAUSED => "Paused".into(),
         3 => "No picture".into(),
-        0 => "OpenClip daemon is not running".into(),
+        0 => "Quantize daemon is not running".into(),
         _ => "Starting".into(),
     };
     println!("{status}");

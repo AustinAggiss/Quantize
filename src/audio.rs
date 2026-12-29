@@ -1,15 +1,15 @@
 //! Multi-track PipeWire audio capture (48 kHz stereo) + 160 kbps AAC-LC encoding.
 //!
-//! Track 1 ("OpenClip"): Full mix (desktop + mic at `mic_volume` 0-200%) for universal playback.
+//! Track 1 ("Quantize"): Full mix (game + voice + mic at `mic_volume` 0-200%) for universal playback.
 //! Alternate tracks ("Game", "Voice", "Microphone"): Emitted whenever >=2 individual tracks
-//! contain non-silent audio. Voice chat apps are separated via PipeWire's node graph.
+//! contain non-silent audio. Voice chat gets its own track automatically while "Sound device" is "Same as system".
 //!
 //! Sync rule: Timestamp-anchored to `CLOCK_MONOTONIC` relative to video frame 0.
 //! Silent gaps stay silent (zero A/V drift across silence or hotplug).
 
 #![allow(dead_code)]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -38,7 +38,7 @@ struct OcAudioCapOpaque {
 
 type OcAacCb = extern "C" fn(data: *const u8, size: c_int, userdata: *mut c_void);
 type OcDevCb = extern "C" fn(id: *const c_char, desc: *const c_char, userdata: *mut c_void);
-type OcAudioPktCb = extern "C" fn(lane: c_int, ts_ns: i64, pcm: *const i16, frames: c_int, userdata: *mut c_void);
+type OcAudioPktCb = extern "C" fn(lane: c_int, stream_id: u32, ts_ns: i64, pcm: *const i16, frames: c_int, userdata: *mut c_void);
 
 extern "C" {
     fn oc_aac_open(bitrate: u32) -> *mut OcAacOpaque;
@@ -55,6 +55,7 @@ extern "C" {
         userdata: *mut c_void,
     ) -> *mut OcAudioCapOpaque;
     fn oc_audio_has_voice(cap: *mut OcAudioCapOpaque) -> c_int;
+    fn oc_audio_has_game_sep(cap: *mut OcAudioCapOpaque) -> c_int;
     fn oc_audio_close(cap: *mut OcAudioCapOpaque);
 }
 
@@ -320,11 +321,11 @@ pub fn devices(mic: bool) -> Vec<(String, String)> {
 
 #[derive(Default)]
 struct Inbox {
-    packets: Vec<(usize, i64, Vec<i16>)>,
+    packets: Vec<(usize, u32, i64, i64, Vec<i16>)>,
 }
 
-extern "C" fn audio_pkt_cb(lane: c_int, ts_ns: i64, pcm: *const i16, frames: c_int, userdata: *mut c_void) {
-    if pcm.is_null() || frames <= 0 || userdata.is_null() || !(0..=2).contains(&lane) {
+extern "C" fn audio_pkt_cb(lane: c_int, stream_id: u32, ts_ns: i64, pcm: *const i16, frames: c_int, userdata: *mut c_void) {
+    if pcm.is_null() || frames <= 0 || userdata.is_null() || !(0..=3).contains(&lane) {
         return;
     }
     unsafe {
@@ -333,11 +334,31 @@ extern "C" fn audio_pkt_cb(lane: c_int, ts_ns: i64, pcm: *const i16, frames: c_i
         // Filter pure digital silence cheaply
         let silent = !slice.iter().any(|&x| x.unsigned_abs() > 1);
         if let Ok(mut guard) = inbox.try_lock() {
-            if guard.packets.len() < 512 {
-                guard.packets.push((lane as usize, ts_ns, if silent { vec![] } else { slice.to_vec() }));
+            if guard.packets.len() < 1024 {
+                guard.packets.push((lane as usize, stream_id, ts_ns, frames as i64, if silent { vec![] } else { slice.to_vec() }));
             }
         }
     }
+}
+
+fn take_and_mix(lanes: &mut HashMap<u32, Lane>, out: &mut [i16], tmp: &mut [i16]) -> bool {
+    out.fill(0);
+    let mut acc = [0i32; FRAME as usize * 2];
+    let mut any = false;
+    for lane in lanes.values_mut() {
+        if lane.take(tmp) {
+            any = true;
+            for (d, &s) in acc.iter_mut().zip(tmp.iter()) {
+                *d += s as i32;
+            }
+        }
+    }
+    if any {
+        for (d, &s) in out.iter_mut().zip(acc.iter()) {
+            *d = s.clamp(-32768, 32767) as i16;
+        }
+    }
+    any
 }
 
 /// The PipeWire audio thread. `start_ns` is the `CLOCK_MONOTONIC` timestamp of video frame 0.
@@ -366,8 +387,8 @@ pub fn run(sh: Arc<AudioShared>, start_ns: i64, desktop: Option<&str>, mic: Opti
     sh.opens.fetch_add(1, Ordering::Relaxed);
     {
         let mut devs = sh.devices.lock().unwrap();
-        devs[0] = desktop.map(|d| if d.is_empty() { "PipeWire Default".into() } else { d.into() }).unwrap_or_default();
-        devs[1] = mic.map(|m| if m.is_empty() { "PipeWire Default".into() } else { m.into() }).unwrap_or_default();
+        devs[0] = desktop.map(|d| if d.is_empty() { "Same as system".into() } else { d.into() }).unwrap_or_default();
+        devs[1] = mic.map(|m| if m.is_empty() { "Same as system".into() } else { m.into() }).unwrap_or_default();
     }
 
     let flushed = {
@@ -376,11 +397,18 @@ pub fn run(sh: Arc<AudioShared>, start_ns: i64, desktop: Option<&str>, mic: Opti
         r.iter_mut().for_each(|r| r.fill(end));
         end as i64 * FRAME
     };
-    let mut lanes = [0, 1, 2].map(|_| Lane::new(flushed));
+    let mut desktop_lane = Lane::new(flushed);
+    let mut mic_lane = Lane::new(flushed);
+    let mut voice_lanes: HashMap<u32, Lane> = HashMap::new();
+    let mut game_lanes: HashMap<u32, Lane> = HashMap::new();
     let mut coders: Vec<Coder> = vec![];
     let mut split = sh.rings.lock().unwrap().len() > 1;
     let mut pcm = [0i16; FRAME as usize * 2];
-    let mut parts_pcm = [[0i16; FRAME as usize * 2]; 3];
+    let mut desktop_pcm = [0i16; FRAME as usize * 2];
+    let mut sep_game_pcm = [0i16; FRAME as usize * 2];
+    let mut voice_pcm = [0i16; FRAME as usize * 2];
+    let mut mic_pcm = [0i16; FRAME as usize * 2];
+    let mut tmp_pcm = [0i16; FRAME as usize * 2];
 
     let to_pos = move |ts_ns: i64| ((ts_ns - start_ns) as i128 * RATE as i128 / 1_000_000_000i128) as i64;
     let margin = RATE * 120 / 1000;
@@ -388,15 +416,23 @@ pub fn run(sh: Arc<AudioShared>, start_ns: i64, desktop: Option<&str>, mic: Opti
     while !sh.quit.load(Ordering::Relaxed) {
         std::thread::park_timeout(Duration::from_millis(100));
 
+        let cur_flushed = desktop_lane.flushed;
         let pkts = std::mem::take(&mut inbox.lock().unwrap().packets);
-        for (lane, ts, data) in pkts {
-            let frames = if data.is_empty() { FRAME } else { (data.len() / 2) as i64 };
+        for (lane, sid, ts, frames, data) in pkts {
             let opt = (!data.is_empty()).then_some(data.as_slice());
-            lanes[lane].packet(to_pos(ts), frames, opt, &sh);
+            let pos = to_pos(ts);
+            match lane {
+                0 => desktop_lane.packet(pos, frames, opt, &sh),
+                1 => voice_lanes.entry(sid).or_insert_with(|| Lane::new(cur_flushed)).packet(pos, frames, opt, &sh),
+                2 => mic_lane.packet(pos, frames, opt, &sh),
+                3 => game_lanes.entry(sid).or_insert_with(|| Lane::new(cur_flushed)).packet(pos, frames, opt, &sh),
+                _ => {}
+            }
         }
 
-        let has_voice = unsafe { oc_audio_has_voice(cap) != 0 };
-        let need_split = (desktop.is_some() && mic.is_some()) || has_voice;
+        let has_voice_cap = unsafe { oc_audio_has_voice(cap) != 0 };
+        let has_game_cap = unsafe { oc_audio_has_game_sep(cap) != 0 };
+        let need_split = (desktop.is_some() && mic.is_some()) || has_voice_cap;
         if need_split && !split {
             split = true;
             let mut r = sh.rings.lock().unwrap();
@@ -410,49 +446,68 @@ pub fn run(sh: Arc<AudioShared>, start_ns: i64, desktop: Option<&str>, mic: Opti
         }
 
         let ready = to_pos(crate::recorder::mono_ns()) - margin;
-        while lanes[0].flushed + FRAME <= ready {
-            let mut has = [false; 3];
-            for i in 0..3 {
-                has[i] = lanes[i].take(&mut parts_pcm[i]);
-            }
-            if has[2] {
-                has[2] = mic_level(&mut parts_pcm[2], sh.mic_volume.load(Ordering::Relaxed));
+        while desktop_lane.flushed + FRAME <= ready {
+            let has_desktop = desktop_lane.take(&mut desktop_pcm);
+            let has_voice_audio = take_and_mix(&mut voice_lanes, &mut voice_pcm, &mut tmp_pcm);
+            let has_sep_game = take_and_mix(&mut game_lanes, &mut sep_game_pcm, &mut tmp_pcm);
+            let mut has_mic = mic_lane.take(&mut mic_pcm);
+            if has_mic {
+                has_mic = mic_level(&mut mic_pcm, sh.mic_volume.load(Ordering::Relaxed));
             }
 
-            // When Voice is captured separately from Desktop sink monitor, subtract Voice from Game
-            // so Game track excludes Discord/TeamSpeak while Track 1 ("OpenClip") keeps full mix!
-            let mut game_pcm = parts_pcm[0];
-            let mut has_game = has[0];
-            if has_voice && has[0] && has[1] {
-                let mut non_zero = false;
-                for i in 0..game_pcm.len() {
-                    let v = (game_pcm[i] as i32 - parts_pcm[1][i] as i32).clamp(-32768, 32767) as i16;
-                    game_pcm[i] = v;
-                    if v.unsigned_abs() > 2 {
-                        non_zero = true;
-                    }
+            // Clean zero-bleed Game track:
+            // When voice chat separation is active on "Same as system", non-voice streams are captured
+            // directly into `game_lanes` so Voice never bleeds into Game (zero subtraction echo).
+            let (game_from_sep, has_game) = if has_voice_cap && has_game_cap {
+                (true, has_sep_game)
+            } else if has_voice_cap {
+                // Only voice streams are active on desktop; fall back to desktop monitor if voice is silent
+                if has_desktop && !has_voice_audio {
+                    (false, true)
+                } else {
+                    sep_game_pcm.fill(0);
+                    (true, false)
                 }
-                has_game = non_zero;
-            }
+            } else {
+                (false, has_desktop)
+            };
 
-            // Mix = Desktop (already contains Game+Voice) + Mic
-            let mix_has = has[0] || has[2];
+            // Track 1 ("Quantize"): full mix matching the sum of all active tracks
+            let use_parts_mix = has_voice_cap && (has_game || has_voice_audio);
+            let mix_has = if use_parts_mix {
+                has_game || has_voice_audio || has_mic
+            } else {
+                has_desktop || has_mic
+            };
             if mix_has {
+                let game_slice = if game_from_sep { &sep_game_pcm } else { &desktop_pcm };
                 for i in 0..pcm.len() {
-                    let a = if has[0] { parts_pcm[0][i] as i32 } else { 0 };
-                    let b = if has[2] { parts_pcm[2][i] as i32 } else { 0 };
-                    pcm[i] = (a + b).clamp(-32768, 32767) as i16;
+                    let s = if use_parts_mix {
+                        (if has_game { game_slice[i] as i32 } else { 0 })
+                            + (if has_voice_audio { voice_pcm[i] as i32 } else { 0 })
+                            + (if has_mic { mic_pcm[i] as i32 } else { 0 })
+                    } else {
+                        (if has_desktop { desktop_pcm[i] as i32 } else { 0 })
+                            + (if has_mic { mic_pcm[i] as i32 } else { 0 })
+                    };
+                    pcm[i] = s.clamp(-32768, 32767) as i16;
                 }
             }
 
             let mut rings = sh.rings.lock().unwrap();
             coder.frame(&mut pcm, mix_has, &mut |f| rings[0].push(f))?;
             if split && rings.len() >= 4 {
-                coders[0].frame(&mut game_pcm, has_game, &mut |f| rings[1].push(f))?;
-                coders[1].frame(&mut parts_pcm[1], has[1], &mut |f| rings[2].push(f))?;
-                coders[2].frame(&mut parts_pcm[2], has[2], &mut |f| rings[3].push(f))?;
+                let game_mut = if game_from_sep { &mut sep_game_pcm } else { &mut desktop_pcm };
+                coders[0].frame(game_mut, has_game, &mut |f| rings[1].push(f))?;
+                coders[1].frame(&mut voice_pcm, has_voice_audio, &mut |f| rings[2].push(f))?;
+                coders[2].frame(&mut mic_pcm, has_mic, &mut |f| rings[3].push(f))?;
             }
         }
+
+        // Prune long-silent per-app lanes (>5 s idle) so closed apps never linger
+        let stale = desktop_lane.flushed - RATE * 5;
+        voice_lanes.retain(|_, l| l.sound_end > stale || l.next > stale);
+        game_lanes.retain(|_, l| l.sound_end > stale || l.next > stale);
     }
 
     unsafe { oc_audio_close(cap) };
