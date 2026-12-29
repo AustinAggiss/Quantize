@@ -28,6 +28,8 @@ pub struct Config {
     pub mic: bool,
     pub sound_device: String,
     pub mic_device: String,
+    pub audio_tracks: u32,
+    pub track_devices: [String; 6],
     pub disk: bool,
     pub test: bool,
     pub probe: u32,
@@ -169,8 +171,10 @@ fn clip_audio(sh: &audio::AudioShared, first: u64, last: u64, fps: u32) -> Vec<m
         sh.wake();
         std::thread::sleep(Duration::from_millis(10));
     }
-    let names = std::iter::once("Quantize").chain(audio::PARTS);
-    let mut v: Vec<mp4::AudioInfo> = sh.rings.lock().unwrap().iter().zip(names).map(|(ring, name)| {
+    let names = sh.track_names.lock().unwrap().clone();
+    let custom = sh.custom_mode.load(Ordering::Relaxed);
+    let mut v: Vec<mp4::AudioInfo> = sh.rings.lock().unwrap().iter().enumerate().map(|(i, ring)| {
+        let name = names.get(i).cloned().unwrap_or_else(|| if i == 0 { "Quantize".into() } else { format!("Track {i}") });
         let (got, frames) = ring.range(k_start, k_end);
         let lead_ms = (((got as i64 * FRAME - d0).max(0) * 1000 + RATE / 2) / RATE) as u32;
         mp4::AudioInfo { frames, lead_ms, bitrate: audio::AAC_BITRATE, name }
@@ -179,9 +183,16 @@ fn clip_audio(sh: &audio::AudioShared, first: u64, last: u64, fps: u32) -> Vec<m
     if mix.frames.is_empty() {
         return vec![];
     }
-    v.retain(|t| t.frames.iter().any(|f| f[..] != audio::SILENT_FRAME));
-    if v.len() < 2 {
-        v.clear();
+    if custom {
+        // In custom multi-track mode (>=2 assigned tracks), keep every configured track consistently in the MP4
+        if v.len() < 2 {
+            v.clear();
+        }
+    } else {
+        v.retain(|t| t.frames.iter().any(|f| f[..] != audio::SILENT_FRAME));
+        if v.len() < 2 {
+            v.clear();
+        }
     }
     v.insert(0, mix);
     v
@@ -450,22 +461,35 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool, String> {
     }
 
     // Multi-track PipeWire audio anchored to the exact same `start` timestamp
-    let audio = if cfg.desktop_audio || cfg.mic {
+    let want_audio = cfg.audio_tracks > 0 || cfg.desktop_audio || cfg.mic;
+    let audio = if want_audio {
         let sh = audio::AudioShared::new(cfg.clip_seconds + 4, shared.mic_volume.clone());
         let sh2 = sh.clone();
+        let custom_n = cfg.audio_tracks.min(audio::MAX_PARTS as u32) as usize;
+        let custom_specs: Vec<String> = cfg.track_devices[..custom_n].to_vec();
         let desktop = cfg.desktop_audio.then(|| cfg.sound_device.clone());
         let mic = cfg.mic.then(|| cfg.mic_device.clone());
         let thread = std::thread::spawn(move || {
-            while let Err(e) = audio::run(sh2.clone(), start, desktop.as_deref(), mic.as_deref()) {
-                eprintln!("audio stopped: {e}");
-                crate::log::fault(format!("The sound stopped: {e}"));
-                for _ in 0..20 {
-                    if !sh2.quit.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(100));
+            loop {
+                let res = if custom_n > 0 {
+                    audio::run_custom(sh2.clone(), start, &custom_specs)
+                } else {
+                    audio::run(sh2.clone(), start, desktop.as_deref(), mic.as_deref())
+                };
+                match res {
+                    Ok(()) => break,
+                    Err(e) => {
+                        eprintln!("audio stopped: {e}");
+                        crate::log::fault(format!("The sound stopped: {e}"));
+                        for _ in 0..20 {
+                            if !sh2.quit.load(Ordering::Relaxed) {
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                        }
+                        if sh2.quit.load(Ordering::Relaxed) {
+                            break;
+                        }
                     }
-                }
-                if sh2.quit.load(Ordering::Relaxed) {
-                    break;
                 }
             }
             sh2.quit.store(true, Ordering::Relaxed);

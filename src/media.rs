@@ -42,6 +42,7 @@ extern "C" {
 
     fn oc_audio_out_open() -> *mut OcAudioOutOpaque;
     fn oc_audio_out_set_track(o: *mut OcAudioOutOpaque, idx: c_int, pcm: *mut f32, frames: usize, has_parts: c_int);
+    fn oc_audio_out_set_part_gain(o: *mut OcAudioOutOpaque, idx: c_int, gain: f32);
     fn oc_audio_out_control(o: *mut OcAudioOutOpaque, playing: c_int, seek_s: f64, vol: f32, gain: f32, g0: f32, g1: f32, g2: f32, loop_a: f64, loop_b: f64);
     fn oc_audio_out_pos(o: *mut OcAudioOutOpaque) -> f64;
     fn oc_audio_out_close(o: *mut OcAudioOutOpaque);
@@ -346,8 +347,9 @@ pub struct Player {
     pub volume: f32,
     pub muted: bool,
     pub gain: f32,
-    pub parts_present: [bool; 3],
-    pub part_gains: [f32; 3],
+    pub parts_present: [bool; crate::audio::MAX_PARTS],
+    pub part_gains: [f32; crate::audio::MAX_PARTS],
+    pub part_names: [String; crate::audio::MAX_PARTS],
     pub loop_a: f64,
     pub loop_b: f64,
     pub frame: Option<Img>,
@@ -363,19 +365,30 @@ impl Player {
         let (w, h, fps, dur, _at) = probe(path)?;
         let dur = dur.max(0.1);
         let audio = unsafe { oc_audio_out_open() };
-        let mut parts_present = [false; 3];
+        let mut parts_present = [false; crate::audio::MAX_PARTS];
+        let mut part_names: [String; crate::audio::MAX_PARTS] = [
+            "Game".into(),
+            "Voice".into(),
+            "Microphone".into(),
+            "Track 4".into(),
+            "Track 5".into(),
+            "Track 6".into(),
+        ];
 
-        // Inspect MP4 tracks to detect Quantize's separate Game/Voice/Microphone tracks
-        let mut track_indices: [Option<i32>; 4] = [None; 4]; // 0=mix, 1=Game, 2=Voice, 3=Mic
+        // Inspect MP4 tracks to detect Quantize's separate audio tracks (Auto or Custom 1..=6)
+        let mut track_indices: [Option<i32>; crate::audio::MAX_PARTS + 1] = [None; crate::audio::MAX_PARTS + 1];
         if let Ok(mut f) = std::fs::File::open(path) {
             if let Ok((_, tracks)) = crate::cut::index(&mut f) {
                 let mut aidx = 0i32;
                 for t in &tracks {
                     if !t.video {
                         match t.part {
-                            Some(p) if p < 3 => {
+                            Some(p) if p < crate::audio::MAX_PARTS => {
                                 track_indices[p + 1] = Some(aidx);
                                 parts_present[p] = true;
+                                if !t.name.is_empty() {
+                                    part_names[p] = t.name.clone();
+                                }
                             }
                             None => track_indices[0] = Some(aidx),
                             _ => {}
@@ -395,7 +408,7 @@ impl Player {
                 let o = audio_addr as *mut OcAudioOutOpaque;
                 if let Ok(c) = CString::new(p_clone.as_os_str().as_bytes()) {
                     if has_parts {
-                        for k in 0..3 {
+                        for k in 0..crate::audio::MAX_PARTS {
                             if let Some(aidx) = track_indices[k + 1] {
                                 let (mut ptr, mut frames) = (std::ptr::null_mut(), 0usize);
                                 if unsafe { oc_media_decode_audio(c.as_ptr(), aidx, 0.0, 0.0, &mut ptr, &mut frames) } == 0 {
@@ -427,7 +440,8 @@ impl Player {
             muted: false,
             gain: 1.0,
             parts_present,
-            part_gains: [1.0, 1.0, 1.0],
+            part_gains: [1.0; crate::audio::MAX_PARTS],
+            part_names,
             loop_a: 0.0,
             loop_b: dur,
             frame: img,
@@ -445,6 +459,9 @@ impl Player {
         if self.audio.is_null() { return; }
         let vol = if self.muted { 0.0 } else { self.volume };
         unsafe {
+            for k in 0..crate::audio::MAX_PARTS {
+                oc_audio_out_set_part_gain(self.audio, k as c_int, self.part_gains[k]);
+            }
             oc_audio_out_control(
                 self.audio,
                 self.playing as c_int,

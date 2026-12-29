@@ -330,6 +330,7 @@ fn facts(s: &Settings) -> Vec<(&'static str, String)> {
         ("Video", format!("{}, {} fps, quality {}", if s.height == 0 { "size of the screen".into() } else { format!("{} lines", s.height) }, s.fps, s.quality)),
         ("Recorded screen", own(&s.screen).into()),
         ("Replay", if s.disk { "on the disk" } else { "in RAM" }.into()),
+        ("Audio tracks", if s.audio_tracks == 0 { "automatic".into() } else { format!("{} custom", s.audio_tracks) }),
         ("Desktop sound", if s.desktop_audio { format!("on, device {}", own(&s.sound_device)) } else { on(false) }),
         ("Microphone", if s.mic { format!("on, device {}, {} %", own(&s.mic_device), s.mic_volume) } else { on(false) }),
         ("Storage limit", if s.limit_gb == 0 { on(false) } else { format!("{} GB", s.limit_gb) }),

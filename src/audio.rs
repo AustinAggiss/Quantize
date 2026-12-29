@@ -25,6 +25,7 @@ pub const AAC_BITRATE: u32 = 160_000;
 pub const SILENT_FRAME: [u8; 9] = [0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80];
 const SILENT_BEFORE_SKIP: u32 = 4;
 
+pub const MAX_PARTS: usize = 6;
 pub const PARTS: [&str; 3] = ["Game", "Voice", "Microphone"];
 
 #[repr(C)]
@@ -51,6 +52,12 @@ extern "C" {
         desktop_dev: *const c_char,
         want_mic: c_int,
         mic_dev: *const c_char,
+        cb: OcAudioPktCb,
+        userdata: *mut c_void,
+    ) -> *mut OcAudioCapOpaque;
+    fn oc_audio_open_custom(
+        n_tracks: c_int,
+        specs: *const *const c_char,
         cb: OcAudioPktCb,
         userdata: *mut c_void,
     ) -> *mut OcAudioCapOpaque;
@@ -107,6 +114,8 @@ impl AudioRing {
 
 pub struct AudioShared {
     pub rings: Mutex<Vec<AudioRing>>,
+    pub track_names: Mutex<Vec<String>>,
+    pub custom_mode: AtomicBool,
     pub quit: AtomicBool,
     pub resyncs: AtomicU32,
     pub late: AtomicU32,
@@ -124,6 +133,8 @@ impl AudioShared {
                 first: 0,
                 max: (seconds as i64 * RATE / FRAME + 2) as usize,
             }]),
+            track_names: Mutex::new(vec!["Quantize".into(), "Game".into(), "Voice".into(), "Microphone".into()]),
+            custom_mode: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             resyncs: AtomicU32::new(0),
             late: AtomicU32::new(0),
@@ -325,7 +336,7 @@ struct Inbox {
 }
 
 extern "C" fn audio_pkt_cb(lane: c_int, stream_id: u32, ts_ns: i64, pcm: *const i16, frames: c_int, userdata: *mut c_void) {
-    if pcm.is_null() || frames <= 0 || userdata.is_null() || !(0..=3).contains(&lane) {
+    if pcm.is_null() || frames <= 0 || userdata.is_null() || !(0..MAX_PARTS as c_int).contains(&lane) {
         return;
     }
     unsafe {
@@ -514,6 +525,151 @@ pub fn run(sh: Arc<AudioShared>, start_ns: i64, desktop: Option<&str>, mic: Opti
     Ok(())
 }
 
+/// Resolve a friendly MP4 track name for a custom track device spec.
+pub fn spec_label(spec: &str, sinks: &[(String, String)], mics: &[(String, String)], idx: usize) -> String {
+    if spec.is_empty() {
+        "System Audio".into()
+    } else if spec == "auto:voice" {
+        "Voice".into()
+    } else if let Some(dev) = spec.strip_prefix("mic:") {
+        if dev.is_empty() {
+            "Microphone".into()
+        } else {
+            mics.iter().find(|d| d.0 == dev).map_or_else(|| dev.to_string(), |d| d.1.clone())
+        }
+    } else {
+        let dev = spec.strip_prefix("sink:").unwrap_or(spec);
+        sinks.iter().find(|d| d.0 == dev).map_or_else(
+            || if dev.is_empty() { format!("Track {}", idx + 1) } else { dev.to_string() },
+            |d| d.1.clone(),
+        )
+    }
+}
+
+/// Custom multi-track PipeWire audio thread (1..=6 user-assigned tracks).
+pub fn run_custom(sh: Arc<AudioShared>, start_ns: i64, specs: &[String]) -> Result<(), String> {
+    let n = specs.len().clamp(1, MAX_PARTS);
+    *sh.waker.lock().unwrap() = Some(std::thread::current());
+    sh.custom_mode.store(true, Ordering::Relaxed);
+
+    let sinks = devices(false);
+    let mics = devices(true);
+    let mut names = vec!["Quantize".to_string()];
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for (i, sp) in specs.iter().take(n).enumerate() {
+        let base = spec_label(sp, &sinks, &mics, i);
+        let cnt = seen.entry(base.clone()).or_insert(0);
+        *cnt += 1;
+        let uniq = if *cnt == 1 { base } else { format!("{base} {}", *cnt) };
+        names.push(uniq);
+    }
+    *sh.track_names.lock().unwrap() = names.clone();
+
+    let mut coder = Coder::new()?;
+    let mut coders: Vec<Coder> = if n >= 2 {
+        (0..n).map(|_| Coder::new_quiet()).collect::<Result<Vec<_>, _>>()?
+    } else {
+        vec![]
+    };
+
+    let inbox = Box::new(Mutex::new(Inbox::default()));
+    let inbox_ptr = &*inbox as *const Mutex<Inbox> as *mut c_void;
+    let c_specs: Vec<CString> = specs.iter().take(n).map(|s| CString::new(s.as_str()).unwrap_or_default()).collect();
+    let ptrs: Vec<*const c_char> = c_specs.iter().map(|c| c.as_ptr()).collect();
+
+    let cap = unsafe { oc_audio_open_custom(n as c_int, ptrs.as_ptr(), audio_pkt_cb, inbox_ptr) };
+    if cap.is_null() {
+        return Err("Failed to open custom PipeWire audio tracks".into());
+    }
+    sh.opens.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut devs = sh.devices.lock().unwrap();
+        devs[0] = format!("{n} custom tracks");
+        devs[1] = names[1..].join(", ");
+    }
+
+    let flushed = {
+        let mut r = sh.rings.lock().unwrap();
+        let end = r.iter().map(|r| r.end()).max().unwrap_or(0);
+        r.iter_mut().for_each(|r| r.fill(end));
+        if n >= 2 {
+            let need = n + 1;
+            while r.len() < need {
+                let twin = r[0].twin(false);
+                r.push(twin);
+            }
+            r.truncate(need);
+        }
+        end as i64 * FRAME
+    };
+
+    let mut clock_flushed = flushed;
+    let mut track_lanes: Vec<HashMap<u32, Lane>> = (0..n).map(|_| HashMap::new()).collect();
+    let is_mic: Vec<bool> = specs.iter().take(n).map(|s| s.starts_with("mic:")).collect();
+    let mut track_pcms = vec![[0i16; FRAME as usize * 2]; n];
+    let mut tmp_pcm = [0i16; FRAME as usize * 2];
+    let mut mix_pcm = [0i16; FRAME as usize * 2];
+
+    let to_pos = move |ts_ns: i64| ((ts_ns - start_ns) as i128 * RATE as i128 / 1_000_000_000i128) as i64;
+    let margin = RATE * 120 / 1000;
+
+    while !sh.quit.load(Ordering::Relaxed) {
+        std::thread::park_timeout(Duration::from_millis(100));
+
+        let pkts = std::mem::take(&mut inbox.lock().unwrap().packets);
+        for (lane, sid, ts, frames, data) in pkts {
+            if lane < n {
+                let opt = (!data.is_empty()).then_some(data.as_slice());
+                track_lanes[lane]
+                    .entry(sid)
+                    .or_insert_with(|| Lane::new(clock_flushed))
+                    .packet(to_pos(ts), frames, opt, &sh);
+            }
+        }
+
+        let ready = to_pos(crate::recorder::mono_ns()) - margin;
+        while clock_flushed + FRAME <= ready {
+            clock_flushed += FRAME;
+            let mut has = [false; MAX_PARTS];
+            let mic_vol = sh.mic_volume.load(Ordering::Relaxed);
+            for t in 0..n {
+                has[t] = take_and_mix(&mut track_lanes[t], &mut track_pcms[t], &mut tmp_pcm);
+                if has[t] && is_mic[t] {
+                    has[t] = mic_level(&mut track_pcms[t], mic_vol);
+                }
+            }
+            let mix_has = has[..n].iter().any(|&b| b);
+            if mix_has {
+                for i in 0..mix_pcm.len() {
+                    let mut sum = 0i32;
+                    for t in 0..n {
+                        if has[t] {
+                            sum += track_pcms[t][i] as i32;
+                        }
+                    }
+                    mix_pcm[i] = sum.clamp(-32768, 32767) as i16;
+                }
+            }
+
+            let mut rings = sh.rings.lock().unwrap();
+            coder.frame(&mut mix_pcm, mix_has, &mut |f| rings[0].push(f))?;
+            if n >= 2 && rings.len() > n {
+                for t in 0..n {
+                    coders[t].frame(&mut track_pcms[t], has[t], &mut |f| rings[t + 1].push(f))?;
+                }
+            }
+        }
+
+        let stale = clock_flushed - RATE * 5;
+        for map in &mut track_lanes {
+            map.retain(|_, l| l.sound_end > stale || l.next > stale);
+        }
+    }
+
+    unsafe { oc_audio_close(cap) };
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,5 +711,46 @@ mod tests {
         assert!(lane.take(&mut out) && out.iter().all(|&x| x == 0)); // frame 1: silent zeros
         assert!(lane.take(&mut out) && out[0] == 1000);              // frame 2: tone!
         assert!(!lane.take(&mut out));                               // frame 3: silent elided!
+    }
+
+    #[test]
+    #[ignore]
+    fn live_pipewire_custom_4_tracks() {
+        let sinks = devices(false);
+        let mics = devices(true);
+        println!("PipeWire sinks ({}): {:?}", sinks.len(), sinks);
+        println!("PipeWire mics  ({}): {:?}", mics.len(), mics);
+        assert!(!sinks.is_empty(), "expected at least 1 PipeWire sink");
+        let mut specs: Vec<String> = sinks.iter().take(3).map(|(id, _)| format!("sink:{id}")).collect();
+        if let Some((mic_id, _)) = mics.first() {
+            specs.push(format!("mic:{mic_id}"));
+        } else {
+            specs.push("mic:".into());
+        }
+        let n = specs.len();
+        let sh = AudioShared::new(5, Arc::new(AtomicU32::new(100)));
+        let sh2 = sh.clone();
+        let specs2 = specs.clone();
+        let start = crate::recorder::mono_ns();
+        let h = std::thread::spawn(move || run_custom(sh2, start, &specs2));
+        std::thread::sleep(Duration::from_millis(1200));
+        sh.quit.store(true, Ordering::Relaxed);
+        sh.wake();
+        h.join().unwrap().expect("run_custom failed");
+
+        let names = sh.track_names.lock().unwrap().clone();
+        let rings = sh.rings.lock().unwrap();
+        let late = sh.late.load(Ordering::Relaxed);
+        let resyncs = sh.resyncs.load(Ordering::Relaxed);
+        let opens = sh.opens.load(Ordering::Relaxed);
+        println!("custom names={names:?} rings={} frames={} opens={opens} resyncs={resyncs} late={late}", rings.len(), rings[0].end());
+        assert_eq!(opens, 1);
+        assert_eq!(names.len(), n + 1);
+        assert_eq!(rings.len(), n + 1);
+        assert!(rings[0].end() >= 35, "expected ~50 AAC frames in 1.2s, got {}", rings[0].end());
+        for (i, r) in rings.iter().enumerate() {
+            assert!((r.end() as i64 - rings[0].end() as i64).abs() <= 2, "ring {i} frame count mismatch: {} vs {}", r.end(), rings[0].end());
+        }
+        assert_eq!(late, 0, "expected 0 late packets");
     }
 }

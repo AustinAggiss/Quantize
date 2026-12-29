@@ -273,6 +273,7 @@ static bool parse_json_name(const char *json, char *out, size_t cap) {
 #define MAX_TRACKED_NODES 64
 #define MAX_TRACKED_LINKS 256
 #define MAX_SUB_STREAMS 16
+#define MAX_CUSTOM_TRACKS 6
 
 typedef struct OcAudioCap OcAudioCap;
 
@@ -318,6 +319,10 @@ struct OcAudioCap {
     AudioLaneStream mic;
     AudioLaneStream voice_streams[MAX_SUB_STREAMS];
     AudioLaneStream game_streams[MAX_SUB_STREAMS];
+    AudioLaneStream custom_streams[MAX_CUSTOM_TRACKS];
+    bool custom_mode;
+    int custom_n;
+    int custom_voice_lane; /* -1 if none */
 
     SinkInfo sinks[MAX_TRACKED_NODES];
     size_t n_sinks;
@@ -553,8 +558,8 @@ static void reconcile_separated_streams(OcAudioCap *cap) {
         }
     }
 
-    /* 2. Only when >=1 voice stream exists, also capture clean non-voice Game streams feeding default sink */
-    if (n_want_voice > 0 && have_def_links) {
+    /* 2. Only in Auto mode when >=1 voice stream exists, also capture clean non-voice Game streams feeding default sink */
+    if (!cap->custom_mode && n_want_voice > 0 && have_def_links) {
         for (size_t i = 0; i < cap->n_outputs; i++) {
             OutNodeInfo *o = &cap->outputs[i];
             if (o->is_self || o->is_voice) continue;
@@ -568,8 +573,13 @@ static void reconcile_separated_streams(OcAudioCap *cap) {
         }
     }
 
-    sync_sub_pool(cap, cap->voice_streams, 1, "Quantize Voice", want_voice_ids, want_voice_targets, n_want_voice);
-    sync_sub_pool(cap, cap->game_streams, 3, "Quantize Game", want_game_ids, want_game_targets, n_want_game);
+    int voice_lane = cap->custom_mode ? cap->custom_voice_lane : 1;
+    if (voice_lane >= 0) {
+        sync_sub_pool(cap, cap->voice_streams, voice_lane, "Quantize Voice", want_voice_ids, want_voice_targets, n_want_voice);
+    }
+    if (!cap->custom_mode) {
+        sync_sub_pool(cap, cap->game_streams, 3, "Quantize Game", want_game_ids, want_game_targets, n_want_game);
+    }
 
     int vc = 0, gc = 0;
     for (size_t s = 0; s < MAX_SUB_STREAMS; s++) {
@@ -709,6 +719,7 @@ OcAudioCap *oc_audio_open(
     cap->want_desktop = want_desktop != 0;
     cap->want_mic = want_mic != 0;
     cap->want_voice_sep = want_desktop && (!desktop_dev || !desktop_dev[0]);
+    cap->custom_voice_lane = -1;
     if (desktop_dev) snprintf(cap->desktop_dev, sizeof(cap->desktop_dev), "%s", desktop_dev);
     if (mic_dev) snprintf(cap->mic_dev, sizeof(cap->mic_dev), "%s", mic_dev);
     cap->cb = cb;
@@ -762,6 +773,79 @@ int oc_audio_has_game_sep(OcAudioCap *cap) {
     return cap->active_game_count > 0 ? 1 : 0;
 }
 
+/* Open 1..=6 user-assigned PipeWire tracks. Each spec is:
+ *   ""             -> default system sink monitor
+ *   "auto:voice"   -> automatic PipeWire voice-chat stream capture
+ *   "sink:<name>"  -> specific Audio/Sink monitor
+ *   "mic:"         -> default Audio/Source microphone
+ *   "mic:<name>"   -> specific Audio/Source or Audio/Source/Virtual microphone
+ */
+OcAudioCap *oc_audio_open_custom(
+    int n_tracks, const char **specs,
+    OcAudioPktCb cb, void *userdata
+) {
+    static int pw_inited = 0;
+    if (!pw_inited) { pw_init(NULL, NULL); pw_inited = 1; }
+    if (n_tracks <= 0 || !specs) return NULL;
+    if (n_tracks > MAX_CUSTOM_TRACKS) n_tracks = MAX_CUSTOM_TRACKS;
+
+    OcAudioCap *cap = calloc(1, sizeof(OcAudioCap));
+    if (!cap) return NULL;
+    pthread_mutex_init(&cap->lock, NULL);
+    cap->custom_mode = true;
+    cap->custom_n = n_tracks;
+    cap->custom_voice_lane = -1;
+    cap->cb = cb;
+    cap->userdata = userdata;
+
+    cap->loop = pw_thread_loop_new("quantize-pw-audio", NULL);
+    if (!cap->loop) { free(cap); return NULL; }
+    pw_thread_loop_lock(cap->loop);
+    if (pw_thread_loop_start(cap->loop) < 0) {
+        pw_thread_loop_unlock(cap->loop);
+        pw_thread_loop_destroy(cap->loop);
+        free(cap);
+        return NULL;
+    }
+
+    cap->ctx = pw_context_new(pw_thread_loop_get_loop(cap->loop), NULL, 0);
+    cap->core = pw_context_connect(cap->ctx, NULL, 0);
+    if (!cap->core) {
+        pw_thread_loop_unlock(cap->loop);
+        pw_thread_loop_stop(cap->loop);
+        pw_context_destroy(cap->ctx);
+        pw_thread_loop_destroy(cap->loop);
+        free(cap);
+        return NULL;
+    }
+
+    for (int t = 0; t < n_tracks; t++) {
+        const char *spec = specs[t] ? specs[t] : "";
+        char label[64];
+        snprintf(label, sizeof(label), "Quantize Track %d", t + 1);
+        if (strcmp(spec, "auto:voice") == 0) {
+            cap->want_voice_sep = true;
+            cap->custom_voice_lane = t;
+        } else if (strncmp(spec, "mic:", 4) == 0) {
+            const char *dev = spec + 4;
+            connect_audio_stream(cap, &cap->custom_streams[t], t, 0, label, false, dev[0] != '\0', dev[0] ? dev : NULL);
+        } else if (strncmp(spec, "sink:", 5) == 0) {
+            const char *dev = spec + 5;
+            connect_audio_stream(cap, &cap->custom_streams[t], t, 0, label, true, dev[0] != '\0', dev[0] ? dev : NULL);
+        } else {
+            connect_audio_stream(cap, &cap->custom_streams[t], t, 0, label, true, spec[0] != '\0', spec[0] ? spec : NULL);
+        }
+    }
+
+    if (cap->want_voice_sep) {
+        cap->reg = pw_core_get_registry(cap->core, PW_VERSION_REGISTRY, 0);
+        pw_registry_add_listener(cap->reg, &cap->reg_listener, &cap_reg_events, cap);
+    }
+
+    pw_thread_loop_unlock(cap->loop);
+    return cap;
+}
+
 void oc_audio_close(OcAudioCap *cap) {
     if (!cap) return;
     if (cap->loop) {
@@ -778,6 +862,9 @@ void oc_audio_close(OcAudioCap *cap) {
         for (size_t s = 0; s < MAX_SUB_STREAMS; s++) {
             disconnect_audio_stream(&cap->voice_streams[s]);
             disconnect_audio_stream(&cap->game_streams[s]);
+        }
+        for (int t = 0; t < MAX_CUSTOM_TRACKS; t++) {
+            disconnect_audio_stream(&cap->custom_streams[t]);
         }
         disconnect_audio_stream(&cap->desktop);
         disconnect_audio_stream(&cap->mic);

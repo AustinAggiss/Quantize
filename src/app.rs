@@ -366,6 +366,8 @@ impl Daemon {
             mic: s.mic,
             sound_device: s.sound_device.clone(),
             mic_device: s.mic_device.clone(),
+            audio_tracks: s.audio_tracks,
+            track_devices: s.track_devices.clone(),
             disk: s.disk,
             test: false,
             probe: 0,

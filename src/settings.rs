@@ -268,6 +268,10 @@ pub struct Settings {
     pub restore_token: String,
     /// UI scale percentage: 0 = Auto (scales cleanly on 1440p/3440x1440/4K), or 100..200.
     pub ui_scale: u32,
+    /// Number of custom audio tracks to record: 0 = Auto (Game/Voice/Mic), 1..=6 = custom assigned tracks.
+    pub audio_tracks: u32,
+    /// Assigned device spec per custom track (`""` = Same as system, `"auto:voice"`, `"sink:<id>"`, `"mic:<id>"`).
+    pub track_devices: [String; 6],
     /// The file is there, but nobody could read it. These are the defaults, and they must not replace it.
     pub unread: bool,
 }
@@ -310,6 +314,15 @@ impl Default for Settings {
             games: vec![],
             restore_token: String::new(),
             ui_scale: 0,
+            audio_tracks: 0,
+            track_devices: [
+                String::new(),
+                "auto:voice".into(),
+                "mic:".into(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
             unread: false,
         }
     }
@@ -441,6 +454,13 @@ impl Settings {
                 ("told", _) => s.told = v.into(),
                 ("restore_token", _) => s.restore_token = v.into(),
                 ("ui_scale", Some(n)) => s.ui_scale = if n == 0 { 0 } else { n.clamp(75, 250) },
+                ("audio_tracks", Some(n)) => s.audio_tracks = n.min(6),
+                ("track_0", _) => s.track_devices[0] = v.into(),
+                ("track_1", _) => s.track_devices[1] = v.into(),
+                ("track_2", _) => s.track_devices[2] = v.into(),
+                ("track_3", _) => s.track_devices[3] = v.into(),
+                ("track_4", _) => s.track_devices[4] = v.into(),
+                ("track_5", _) => s.track_devices[5] = v.into(),
                 ("game", _) => s.games.extend(v.split_once('|').filter(|g| !g.0.is_empty() && !g.1.is_empty()).map(|g| (g.0.into(), g.1.into()))),
                 _ => {}
             }
@@ -464,11 +484,15 @@ impl Settings {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        self.save_to(&Self::path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         if self.unread {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         let text = format!(
-            "clip_seconds={}\nfps={}\nheight={}\nquality={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ndesktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\nui_scale={}\n{}",
+            "clip_seconds={}\nfps={}\nheight={}\nquality={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ndesktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\nui_scale={}\naudio_tracks={}\n{}{}",
             self.clip_seconds,
             self.fps,
             self.height,
@@ -503,9 +527,11 @@ impl Settings {
             self.discord as u32,
             self.restore_token,
             self.ui_scale,
+            self.audio_tracks,
+            self.track_devices.iter().enumerate().map(|(i, t)| format!("track_{i}={t}\n")).collect::<String>(),
             self.games.iter().map(|g| format!("game={}|{}\n", g.0, g.1)).collect::<String>()
         );
-        write_whole(&Self::path(), &text)
+        write_whole(path, &text)
     }
 
     /// All keys. The first is the main key.
@@ -741,5 +767,38 @@ mod tests {
         assert_eq!(s.keys(), rest);
         s.set_keys(vec![]);
         assert_eq!(s.keys(), rest);
+    }
+
+    #[test]
+    fn custom_audio_tracks_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("quantize-tracks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("quantize.ini");
+
+        let mut s = Settings::default();
+        assert_eq!(s.audio_tracks, 0);
+        s.audio_tracks = 4;
+        s.track_devices[0] = "sink:streamdeck_games".into();
+        s.track_devices[1] = "sink:streamdeck_voip".into();
+        s.track_devices[2] = "sink:streamdeck_media".into();
+        s.track_devices[3] = "mic:easyeffects_source".into();
+
+        // Changing audio_tracks or track_devices triggers recorder restart
+        let base = Settings::default();
+        assert!(s.restarts(&base));
+        let mut s2 = s.clone();
+        assert!(!s2.restarts(&s));
+        s2.track_devices[2] = "auto:voice".into();
+        assert!(s2.restarts(&s));
+
+        s.save_to(&p).unwrap();
+        let loaded = Settings::load_from(&p);
+        assert_eq!(loaded.audio_tracks, 4);
+        assert_eq!(loaded.track_devices[0], "sink:streamdeck_games");
+        assert_eq!(loaded.track_devices[1], "sink:streamdeck_voip");
+        assert_eq!(loaded.track_devices[2], "sink:streamdeck_media");
+        assert_eq!(loaded.track_devices[3], "mic:easyeffects_source");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

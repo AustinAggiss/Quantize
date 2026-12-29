@@ -49,6 +49,8 @@ fn test_mode(args: &[String]) {
         mic: false,
         sound_device: String::new(),
         mic_device: String::new(),
+        audio_tracks: 0,
+        track_devices: Default::default(),
         disk: false,
         test: true,
         probe: 0,

@@ -469,6 +469,8 @@ flush_enc:
 
 /* ------------------------- PipeWire Playback Output for Viewer/Editor ------------------------- */
 
+#define OC_MAX_PLAY_PARTS 6
+
 typedef struct {
     struct pw_thread_loop *loop;
     struct pw_context *ctx;
@@ -477,14 +479,14 @@ typedef struct {
     struct spa_hook listener;
 
     pthread_mutex_t lock;
-    float *tracks[4];      /* 0 = mix, 1..3 = Game/Voice/Mic */
-    size_t track_len[4];
+    float *tracks[OC_MAX_PLAY_PARTS + 1];      /* 0 = mix, 1..6 = separate tracks */
+    size_t track_len[OC_MAX_PLAY_PARTS + 1];
     int has_parts;
-    size_t pos;            /* current sample index at 48kHz */
+    size_t pos;                                /* current sample index at 48kHz */
     int playing;
-    float master_gain;     /* 0..2 */
-    float volume;          /* 0..1 */
-    float part_gains[3];   /* 0..2 */
+    float master_gain;                         /* 0..2 */
+    float volume;                              /* 0..1 */
+    float part_gains[OC_MAX_PLAY_PARTS];       /* 0..2 */
     size_t loop_a;
     size_t loop_b;
 } OcAudioOut;
@@ -514,7 +516,7 @@ static void on_play_process(void *userdata) {
     } else {
         size_t total = o->track_len[0];
         if (o->has_parts) {
-            for (int k = 1; k <= 3; k++) if (o->track_len[k] > total) total = o->track_len[k];
+            for (int k = 1; k <= OC_MAX_PLAY_PARTS; k++) if (o->track_len[k] > total) total = o->track_len[k];
         }
         size_t la = o->loop_a;
         size_t lb = (o->loop_b > la && o->loop_b <= total) ? o->loop_b : total;
@@ -522,7 +524,7 @@ static void on_play_process(void *userdata) {
             if (o->pos >= lb) o->pos = la;
             float l = 0.0f, r = 0.0f;
             if (o->has_parts) {
-                for (int k = 0; k < 3; k++) {
+                for (int k = 0; k < OC_MAX_PLAY_PARTS; k++) {
                     if (o->tracks[k + 1] && o->pos < o->track_len[k + 1]) {
                         float g = o->part_gains[k];
                         l += o->tracks[k + 1][o->pos * 2] * g;
@@ -563,7 +565,7 @@ OcAudioOut *oc_audio_out_open(void) {
     pthread_mutex_init(&o->lock, NULL);
     o->master_gain = 1.0f;
     o->volume = 0.8f;
-    o->part_gains[0] = o->part_gains[1] = o->part_gains[2] = 1.0f;
+    for (int i = 0; i < OC_MAX_PLAY_PARTS; i++) o->part_gains[i] = 1.0f;
 
     o->loop = pw_thread_loop_new("quantize-pw-play", NULL);
     if (!o->loop) { free(o); return NULL; }
@@ -607,12 +609,19 @@ OcAudioOut *oc_audio_out_open(void) {
 }
 
 void oc_audio_out_set_track(OcAudioOut *o, int idx, float *pcm, size_t frames, int has_parts) {
-    if (!o || idx < 0 || idx > 3) { free(pcm); return; }
+    if (!o || idx < 0 || idx > OC_MAX_PLAY_PARTS) { free(pcm); return; }
     pthread_mutex_lock(&o->lock);
     free(o->tracks[idx]);
     o->tracks[idx] = pcm;
     o->track_len[idx] = frames;
     if (has_parts >= 0) o->has_parts = has_parts;
+    pthread_mutex_unlock(&o->lock);
+}
+
+void oc_audio_out_set_part_gain(OcAudioOut *o, int idx, float gain) {
+    if (!o || idx < 0 || idx >= OC_MAX_PLAY_PARTS) return;
+    pthread_mutex_lock(&o->lock);
+    if (gain >= 0.0f) o->part_gains[idx] = gain;
     pthread_mutex_unlock(&o->lock);
 }
 
@@ -651,7 +660,7 @@ void oc_audio_out_close(OcAudioOut *o) {
         pw_thread_loop_stop(o->loop);
         pw_thread_loop_destroy(o->loop);
     }
-    for (int i = 0; i < 4; i++) free(o->tracks[i]);
+    for (int i = 0; i <= OC_MAX_PLAY_PARTS; i++) free(o->tracks[i]);
     pthread_mutex_destroy(&o->lock);
     free(o);
 }

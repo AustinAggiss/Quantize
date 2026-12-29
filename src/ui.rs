@@ -131,6 +131,13 @@ enum Page {
 }
 
 #[derive(Clone, PartialEq, Debug)]
+enum AudioDropdown {
+    SoundDev,
+    MicDev,
+    Track(usize),
+}
+
+#[derive(Clone, PartialEq, Debug)]
 enum Action {
     Page(Page),
     SaveClip,
@@ -196,6 +203,10 @@ enum Action {
     CycleSoundDev,
     ToggleMic,
     CycleMicDev,
+    SetAudioTracks(u32),
+    ToggleAudioDropdown(AudioDropdown, R),
+    SelectAudioDropdown(AudioDropdown, String),
+    CloseAudioDropdown,
     MicVolSlider,
     ToggleDisk,
     ToggleNameToken(usize),
@@ -314,6 +325,7 @@ struct UiState {
     screens: Vec<screens::Screen>,
     out_devs: Vec<(String, String)>,
     mic_devs: Vec<(String, String)>,
+    audio_dropdown: Option<(AudioDropdown, R)>,
     listening_key: Option<Option<usize>>, // Some(Some(i)) = clip key i, Some(None) = record key
     add_game_open: bool,
     running_apps: Vec<(String, String)>,
@@ -423,6 +435,7 @@ impl UiState {
             screens: vec![],
             out_devs: vec![],
             mic_devs: vec![],
+            audio_dropdown: None,
             listening_key: None,
             add_game_open: false,
             running_apps: vec![],
@@ -986,7 +999,7 @@ impl UiState {
             }
             Action::ResetPartGains => {
                 if let Some(ref mut pl) = self.player {
-                    pl.part_gains = [1.0, 1.0, 1.0];
+                    pl.part_gains = [1.0; crate::audio::MAX_PARTS];
                     pl.sync_audio(None);
                 }
             }
@@ -1050,6 +1063,41 @@ impl UiState {
                 let pos = opts.iter().position(|x| x == &self.settings.mic_device).unwrap_or(0);
                 self.settings.mic_device = opts[(pos + 1) % opts.len()].clone();
                 self.save_settings();
+            }
+            Action::SetAudioTracks(n) => {
+                self.settings.audio_tracks = n.min(crate::audio::MAX_PARTS as u32);
+                self.audio_dropdown = None;
+                self.save_settings();
+            }
+            Action::ToggleAudioDropdown(which, anchor) => {
+                if self.audio_dropdown.as_ref().is_some_and(|(w, _)| w == &which) {
+                    self.audio_dropdown = None;
+                } else {
+                    self.refresh_devices_async();
+                    self.audio_dropdown = Some((which, anchor));
+                }
+            }
+            Action::SelectAudioDropdown(which, val) => {
+                match which {
+                    AudioDropdown::SoundDev => {
+                        self.settings.sound_device = val;
+                        self.settings.desktop_audio = true;
+                    }
+                    AudioDropdown::MicDev => {
+                        self.settings.mic_device = val;
+                        self.settings.mic = true;
+                    }
+                    AudioDropdown::Track(i) => {
+                        if i < self.settings.track_devices.len() {
+                            self.settings.track_devices[i] = val;
+                        }
+                    }
+                }
+                self.audio_dropdown = None;
+                self.save_settings();
+            }
+            Action::CloseAudioDropdown => {
+                self.audio_dropdown = None;
             }
             Action::ToggleDisk => { self.settings.disk = !self.settings.disk; self.save_settings(); }
             Action::ToggleNameToken(i) => {
@@ -1369,6 +1417,15 @@ impl UiState {
             }
         }
 
+        // Open audio device dropdown menu (rendered unclipped above all page content)
+        if self.page == Page::Settings {
+            if let Some((which, anchor)) = self.audio_dropdown.clone() {
+                self.draw_audio_dropdown(c, which, anchor);
+            }
+        } else {
+            self.audio_dropdown = None;
+        }
+
         // Delete confirmation dialog
         if let Some(ref paths) = self.confirm_delete.clone() {
             c.fill(r(0.0, 0.0, self.w, self.h), 0.0, C(0x000000, 0.55));
@@ -1652,8 +1709,9 @@ impl UiState {
             self.page = Page::Library;
             return;
         };
-        let (path, dur, pos, playing, muted, vol, parts_present, part_gains, frame) = (
-            pl.path.clone(), pl.duration, pl.pos, pl.playing, pl.muted, pl.volume, pl.parts_present, pl.part_gains, pl.frame.clone(),
+        let (path, dur, pos, playing, muted, vol, parts_present, part_gains, part_names, frame) = (
+            pl.path.clone(), pl.duration, pl.pos, pl.playing, pl.muted, pl.volume,
+            pl.parts_present, pl.part_gains, pl.part_names.clone(), pl.frame.clone(),
         );
         let pad = if self.fullscreen { 0.0 } else { 16.0 };
         let vid_h = area.h - if self.fullscreen { 64.0 } else { 104.0 };
@@ -1718,13 +1776,43 @@ impl UiState {
         self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::TRASH), false, false, Action::DeleteClips(vec![path]), Some("Move clip to Trash (Del)"));
 
         if self.mixer_open {
-            self.draw_mixer_popup(c, area.right() - 20.0, cy - 8.0, parts_present, part_gains);
+            self.draw_mixer_popup(c, area.right() - 20.0, cy - 8.0, parts_present, part_gains, &part_names);
         }
     }
 
-    fn draw_mixer_popup(&mut self, c: &mut Canvas, anchor_right: f32, anchor_bottom: f32, parts_present: [bool; 3], part_gains: [f32; 3]) {
-        let pw = 368.0;
-        let ph = 208.0;
+    fn track_icon_for(name: &str) -> &'static str {
+        let low = name.to_lowercase();
+        if low.contains("mic") || low.contains("source") || low.contains("input") {
+            icons::MICROPHONE
+        } else if low.contains("voice") || low.contains("voip") || low.contains("discord") || low.contains("chat") {
+            icons::HEADSET
+        } else if low.contains("game") {
+            icons::DEVICE_GAMEPAD_2
+        } else {
+            icons::VOLUME
+        }
+    }
+
+    fn draw_mixer_popup(
+        &mut self,
+        c: &mut Canvas,
+        anchor_right: f32,
+        anchor_bottom: f32,
+        parts_present: [bool; crate::audio::MAX_PARTS],
+        part_gains: [f32; crate::audio::MAX_PARTS],
+        part_names: &[String; crate::audio::MAX_PARTS],
+    ) {
+        let has_multi = parts_present.iter().filter(|&&b| b).count() >= 2;
+        let has_custom = parts_present[3..].iter().any(|&b| b)
+            || (0..3).any(|i| parts_present[i] && part_names[i] != crate::audio::PARTS[i]);
+        let row_indices: Vec<usize> = if has_custom {
+            (0..crate::audio::MAX_PARTS).filter(|&i| parts_present[i]).collect()
+        } else {
+            vec![0, 1, 2]
+        };
+
+        let pw = 388.0;
+        let ph = 82.0 + row_indices.len() as f32 * 40.0;
         let pop = r((anchor_right - pw).max(16.0), (anchor_bottom - ph).max(16.0), pw, ph);
         c.shadow(pop, 12.0, 18.0, 0.70);
         c.fill(pop, 12.0, C(0x181818, 0.98));
@@ -1735,32 +1823,152 @@ impl UiState {
             self.btn_tip(c, r(pop.right() - 74.0, pop.y + 8.0, 60.0, 24.0), "Reset", None, false, false, Action::ResetPartGains, Some("Reset all tracks to 100%"));
         }
 
-        let names = [("Game", icons::DEVICE_GAMEPAD_2), ("Voice", icons::HEADSET), ("Microphone", icons::MICROPHONE)];
-        let has_multi = parts_present.iter().filter(|&&b| b).count() >= 2;
-        for (i, (name, ic)) in names.iter().enumerate() {
-            let ry = pop.y + 42.0 + i as f32 * 42.0;
+        for (row_i, &i) in row_indices.iter().enumerate() {
+            let ry = pop.y + 42.0 + row_i as f32 * 40.0;
             let present = parts_present[i];
             let g = part_gains[i];
+            let name = part_names[i].as_str();
+            let ic = Self::track_icon_for(name);
             let mb = r(pop.x + 14.0, ry, 28.0, 28.0);
-            let muted_ic = if g <= 0.01 { icons::VOLUME_OFF } else { *ic };
+            let muted_ic = if g <= 0.01 { icons::VOLUME_OFF } else { ic };
             self.btn_tip(c, mb, "", Some(muted_ic), g > 0.01 && present, false, Action::PartMute(i), Some(if g > 0.01 { "Mute track" } else { "Unmute track" }));
-            c.text(name, r(pop.x + 48.0, ry, 84.0, 28.0), 12.5, false, Al::L, if present { TEXT } else { DIM });
+            c.text(name, r(pop.x + 48.0, ry, 108.0, 28.0), 12.0, false, Al::L, if present { TEXT } else { DIM });
             if present {
-                let sbar = r(pop.x + 134.0, ry + 7.0, 166.0, 14.0);
+                let sbar = r(pop.x + 160.0, ry + 7.0, 162.0, 14.0);
                 self.slider(c, sbar, (g / 2.0).clamp(0.0, 1.0), Action::PartGainSlider(i), Some("Drag to adjust track volume (0% – 200%)"));
                 let pct = format!("{}%", (g * 100.0).round() as u32);
-                c.text(&pct, r(pop.x + 306.0, ry, 48.0, 28.0), 12.0, false, Al::R, if (g - 1.0).abs() > 0.02 { WHITE } else { SUB });
+                c.text(&pct, r(pop.x + 328.0, ry, 46.0, 28.0), 12.0, false, Al::R, if (g - 1.0).abs() > 0.02 { WHITE } else { SUB });
             } else {
-                c.text("Not recorded in clip", r(pop.x + 134.0, ry, 218.0, 28.0), 11.5, false, Al::L, DIM);
+                c.text("Not recorded in clip", r(pop.x + 160.0, ry, 212.0, 28.0), 11.5, false, Al::L, DIM);
             }
         }
 
         let foot = if has_multi {
             "Preview updates live. Save or Copy for Discord to export this mix."
         } else {
-            "Set Sound device to \"Same as system\" in Settings to split Voice & Game."
+            "Configure separate audio tracks in Settings to mix tracks independently."
         };
         c.text(foot, r(pop.x + 14.0, pop.bottom() - 28.0, pop.w - 28.0, 20.0), 11.0, false, Al::L, SUB);
+    }
+
+    fn dropdown_btn(&mut self, c: &mut Canvas, b: R, label: &str, icon: &'static str, open: bool, dimmed: bool, act: Action, tip: Option<&'static str>) {
+        let hov = self.hit_ex(b, act, CursorIcon::Pointer, tip);
+        let bg = if open {
+            C(0x282828, 1.0)
+        } else if hov {
+            C(0x222222, 1.0)
+        } else {
+            C(0x1b1b1b, 1.0)
+        };
+        c.fill(b, 8.0, bg);
+        c.ring(b.grow(-0.5), 7.5, if open { wa(0.36) } else if hov { wa(0.24) } else { wa(0.12) }, 1.0);
+        c.icon(icon, r(b.x + 8.0, b.y, 18.0, b.h), 15.0, if dimmed { DIM } else { SUB });
+        c.text(label, r(b.x + 30.0, b.y, (b.w - 56.0).max(20.0), b.h), 12.5, false, Al::L, if dimmed { DIM } else { TEXT });
+        c.icon(icons::CHEVRON_DOWN, r(b.right() - 24.0, b.y, 18.0, b.h), 14.0, if open { WHITE } else { SUB });
+    }
+
+    fn track_spec_display(&self, spec: &str) -> (String, &'static str) {
+        if spec.is_empty() {
+            ("Same as system (All Desktop)".into(), icons::VOLUME)
+        } else if spec == "auto:voice" {
+            ("Voice Chat (Auto)".into(), icons::HEADSET)
+        } else if let Some(dev) = spec.strip_prefix("mic:") {
+            if dev.is_empty() {
+                ("Default Microphone".into(), icons::MICROPHONE)
+            } else {
+                let lbl = self.mic_devs.iter().find(|d| d.0 == dev).map_or_else(|| dev.to_string(), |d| d.1.clone());
+                (lbl, icons::MICROPHONE)
+            }
+        } else {
+            let dev = spec.strip_prefix("sink:").unwrap_or(spec);
+            let lbl = self.out_devs.iter().find(|d| d.0 == dev).map_or_else(|| dev.to_string(), |d| d.1.clone());
+            let ic = Self::track_icon_for(&lbl);
+            (lbl, ic)
+        }
+    }
+
+    fn draw_audio_dropdown(&mut self, c: &mut Canvas, which: AudioDropdown, anchor: R) {
+        // Transparent full-window backdrop so clicking anywhere outside closes the menu
+        let _ = self.hit_ex(r(0.0, 0.0, self.w, self.h), Action::CloseAudioDropdown, CursorIcon::Default, None);
+
+        enum Item {
+            Header(&'static str),
+            Option(String, String, &'static str),
+        }
+        let mut items: Vec<Item> = Vec::new();
+        let current_val: String = match &which {
+            AudioDropdown::SoundDev => {
+                items.push(Item::Option(String::new(), "Same as system".into(), icons::VOLUME));
+                for (id, desc) in &self.out_devs {
+                    items.push(Item::Option(id.clone(), desc.clone(), Self::track_icon_for(desc)));
+                }
+                self.settings.sound_device.clone()
+            }
+            AudioDropdown::MicDev => {
+                items.push(Item::Option(String::new(), "Same as system".into(), icons::MICROPHONE));
+                for (id, desc) in &self.mic_devs {
+                    items.push(Item::Option(id.clone(), desc.clone(), icons::MICROPHONE));
+                }
+                self.settings.mic_device.clone()
+            }
+            AudioDropdown::Track(idx) => {
+                items.push(Item::Header("OUTPUTS & AUTO"));
+                items.push(Item::Option(String::new(), "Same as system (All Desktop)".into(), icons::VOLUME));
+                items.push(Item::Option("auto:voice".into(), "Voice Chat (Auto)".into(), icons::HEADSET));
+                for (id, desc) in &self.out_devs {
+                    items.push(Item::Option(format!("sink:{id}"), desc.clone(), Self::track_icon_for(desc)));
+                }
+                items.push(Item::Header("MICROPHONES"));
+                items.push(Item::Option("mic:".into(), "Default Microphone".into(), icons::MICROPHONE));
+                for (id, desc) in &self.mic_devs {
+                    items.push(Item::Option(format!("mic:{id}"), desc.clone(), icons::MICROPHONE));
+                }
+                self.settings.track_devices.get(*idx).cloned().unwrap_or_default()
+            }
+        };
+
+        let row_h = 30.0f32;
+        let hdr_h = 22.0f32;
+        let content_h: f32 = items.iter().map(|it| match it { Item::Header(_) => hdr_h, Item::Option(..) => row_h }).sum();
+        let mw = anchor.w.max(320.0).min(self.w - 32.0);
+        let mh = (content_h + 12.0).min(self.h - 40.0);
+        let mx = anchor.x.clamp(16.0, (self.w - mw - 16.0).max(16.0));
+        let my = if anchor.bottom() + 4.0 + mh <= self.h - 12.0 {
+            anchor.bottom() + 4.0
+        } else {
+            (anchor.y - 4.0 - mh).max(12.0)
+        };
+        let menu = r(mx, my, mw, mh);
+
+        c.shadow(menu, 10.0, 18.0, 0.72);
+        c.fill(menu, 10.0, C(0x191919, 0.99));
+        c.ring(menu.grow(-0.5), 9.5, wa(0.24), 1.0);
+
+        let mut iy = menu.y + 6.0;
+        for item in items {
+            match item {
+                Item::Header(title) => {
+                    if iy + hdr_h > menu.bottom() - 4.0 { break; }
+                    c.text(title, r(menu.x + 12.0, iy + 2.0, menu.w - 24.0, hdr_h - 2.0), 10.5, true, Al::L, DIM);
+                    iy += hdr_h;
+                }
+                Item::Option(val, label, ic) => {
+                    if iy + row_h > menu.bottom() - 4.0 { break; }
+                    let row = r(menu.x + 6.0, iy, menu.w - 12.0, row_h);
+                    let selected = val == current_val;
+                    let hov = self.hit_ex(row, Action::SelectAudioDropdown(which.clone(), val), CursorIcon::Pointer, None);
+                    if selected || hov {
+                        c.fill(row, 6.0, if selected { C(0x2b2b2b, 1.0) } else { C(0x232323, 1.0) });
+                    }
+                    c.icon(ic, r(row.x + 6.0, row.y, 18.0, row.h), 14.0, if selected { WHITE } else { SUB });
+                    c.text(&label, r(row.x + 28.0, row.y, row.w - 52.0, row.h), 12.5, selected, Al::L, if selected { WHITE } else { TEXT });
+                    if selected {
+                        c.icon(icons::CHECK, r(row.right() - 22.0, row.y, 16.0, row.h), 14.0, C(0x40d87a, 1.0));
+                    }
+                    iy += row_h;
+                }
+            }
+        }
     }
 
     fn draw_editor(&mut self, c: &mut Canvas, area: R) {
@@ -1768,8 +1976,9 @@ impl UiState {
             self.page = Page::Library;
             return;
         };
-        let (path, dur, pos, playing, gain, parts_present, part_gains, frame) = (
-            pl.path.clone(), pl.duration, pl.pos, pl.playing, pl.gain, pl.parts_present, pl.part_gains, pl.frame.clone(),
+        let (path, dur, pos, playing, gain, parts_present, part_gains, part_names, frame) = (
+            pl.path.clone(), pl.duration, pl.pos, pl.playing, pl.gain,
+            pl.parts_present, pl.part_gains, pl.part_names.clone(), pl.frame.clone(),
         );
 
         let side_w = if self.settings.column { 240.0 } else { 0.0 };
@@ -1894,9 +2103,9 @@ impl UiState {
             }
         }
 
-        // Multi-Track Audio Mixer Popup (Game, Voice, Microphone)
+        // Multi-Track Audio Mixer Popup
         if self.mixer_open {
-            self.draw_mixer_popup(c, ex + ew, ty - 8.0, parts_present, part_gains);
+            self.draw_mixer_popup(c, ex + ew, ty - 8.0, parts_present, part_gains, &part_names);
         }
     }
 
@@ -2066,124 +2275,215 @@ impl UiState {
         // 3. Audio (PipeWire)
         heading(c, &mut y, "Audio (PipeWire)");
 
-        // Card A: Desktop & Game Audio
-        let d_on = self.settings.desktop_audio;
-        let d_card = r(x0, y, col_w, 86.0);
-        c.fill(d_card, 10.0, C(0x161616, 1.0));
-        c.ring(d_card.grow(-0.5), 9.5, wa(if d_on { 0.14 } else { 0.07 }), 1.0);
-        c.icon(icons::VOLUME, r(d_card.x + 14.0, d_card.y + 12.0, 20.0, 20.0), 17.0, if d_on { TEXT } else { DIM });
-        c.text("Record desktop & game audio", r(d_card.x + 40.0, d_card.y + 10.0, 320.0, 24.0), 13.5, true, Al::L, if d_on { TEXT } else { SUB });
-        c.text(
-            if d_on { "On" } else { "Off" },
-            r(d_card.right() - 104.0, d_card.y + 10.0, 38.0, 24.0),
-            12.0,
-            true,
-            Al::R,
-            if d_on { C(0x40d87a, 1.0) } else { DIM },
-        );
-        self.toggle_tip(
-            c,
-            r(d_card.right() - 60.0, d_card.y + 10.0, 46.0, 24.0),
-            d_on,
-            Action::ToggleDesktopAudio,
-            Some("Turn desktop & game audio recording on or off"),
-        );
+        // Track count mode selector: Auto | 1 | 2 | 3 | 4 | 5 | 6
+        c.text("Audio tracks", r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
+        let track_opts: [(u32, &str, &str); 7] = [
+            (0, "Auto", "Automatically records Game, Voice chat & Mic separately"),
+            (1, "1", "Record 1 custom assigned audio track"),
+            (2, "2", "Record 2 custom assigned audio tracks (+ full mix)"),
+            (3, "3", "Record 3 custom assigned audio tracks (+ full mix)"),
+            (4, "4", "Record 4 custom assigned audio tracks (+ full mix)"),
+            (5, "5", "Record 5 custom assigned audio tracks (+ full mix)"),
+            (6, "6", "Record 6 custom assigned audio tracks (+ full mix)"),
+        ];
+        let mut tx = x0 + 170.0;
+        for &(n, lbl, tip) in &track_opts {
+            let bw = if n == 0 { 68.0 } else { 42.0 };
+            self.btn_tip(c, r(tx, y, bw, 30.0), lbl, None, self.settings.audio_tracks == n, false, Action::SetAudioTracks(n), Some(tip));
+            tx += bw + 8.0;
+        }
+        y += 42.0;
 
-        c.text("Sound device", r(d_card.x + 14.0, d_card.y + 44.0, 146.0, 30.0), 12.5, false, Al::L, if d_on { SUB } else { DIM });
-        let d_lbl = if !d_on {
-            "Disabled — click to enable desktop audio".into()
-        } else if self.settings.sound_device.is_empty() {
-            "Same as system".into()
-        } else {
-            self.out_devs.iter().find(|d| d.0 == self.settings.sound_device).map_or(self.settings.sound_device.clone(), |d| d.1.clone())
-        };
-        self.btn_tip(
-            c,
-            r(d_card.x + 166.0, d_card.y + 44.0, 340.0, 30.0),
-            &d_lbl,
-            Some(if d_on { icons::VOLUME } else { icons::VOLUME_OFF }),
-            false,
-            false,
-            if d_on { Action::CycleSoundDev } else { Action::ToggleDesktopAudio },
-            Some(if d_on {
-                "Click to switch output device. Keep on \"Same as system\" so voice chat gets its own track"
+        if self.settings.audio_tracks == 0 {
+            // Card A: Desktop & Game Audio
+            let d_on = self.settings.desktop_audio;
+            let d_card = r(x0, y, col_w, 86.0);
+            c.fill(d_card, 10.0, C(0x161616, 1.0));
+            c.ring(d_card.grow(-0.5), 9.5, wa(if d_on { 0.14 } else { 0.07 }), 1.0);
+            c.icon(icons::VOLUME, r(d_card.x + 14.0, d_card.y + 12.0, 20.0, 20.0), 17.0, if d_on { TEXT } else { DIM });
+            c.text("Record desktop & game audio", r(d_card.x + 40.0, d_card.y + 10.0, 320.0, 24.0), 13.5, true, Al::L, if d_on { TEXT } else { SUB });
+            c.text(
+                if d_on { "On" } else { "Off" },
+                r(d_card.right() - 104.0, d_card.y + 10.0, 38.0, 24.0),
+                12.0,
+                true,
+                Al::R,
+                if d_on { C(0x40d87a, 1.0) } else { DIM },
+            );
+            self.toggle_tip(
+                c,
+                r(d_card.right() - 60.0, d_card.y + 10.0, 46.0, 24.0),
+                d_on,
+                Action::ToggleDesktopAudio,
+                Some("Turn desktop & game audio recording on or off"),
+            );
+
+            c.text("Sound device", r(d_card.x + 14.0, d_card.y + 44.0, 146.0, 30.0), 12.5, false, Al::L, if d_on { SUB } else { DIM });
+            let d_lbl = if !d_on {
+                "Disabled — click to enable desktop audio".into()
+            } else if self.settings.sound_device.is_empty() {
+                "Same as system".into()
             } else {
-                "Desktop & game audio is currently muted. Click to enable"
-            }),
-        );
-        y += 96.0;
+                self.out_devs.iter().find(|d| d.0 == self.settings.sound_device).map_or(self.settings.sound_device.clone(), |d| d.1.clone())
+            };
+            let d_rect = r(d_card.x + 166.0, d_card.y + 44.0, 360.0, 30.0);
+            let d_open = self.audio_dropdown.as_ref().is_some_and(|(w, _)| *w == AudioDropdown::SoundDev);
+            self.dropdown_btn(
+                c,
+                d_rect,
+                &d_lbl,
+                if d_on { icons::VOLUME } else { icons::VOLUME_OFF },
+                d_open,
+                !d_on,
+                if d_on { Action::ToggleAudioDropdown(AudioDropdown::SoundDev, d_rect) } else { Action::ToggleDesktopAudio },
+                Some(if d_on {
+                    "Choose output device. Keep on \"Same as system\" so voice chat gets its own track"
+                } else {
+                    "Desktop & game audio is currently muted. Click to enable"
+                }),
+            );
+            y += 96.0;
 
-        // Card B: Microphone
-        let m_on = self.settings.mic;
-        let m_card = r(x0, y, col_w, 122.0);
-        c.fill(m_card, 10.0, C(0x161616, 1.0));
-        c.ring(m_card.grow(-0.5), 9.5, wa(if m_on { 0.14 } else { 0.07 }), 1.0);
-        c.icon(icons::MICROPHONE, r(m_card.x + 14.0, m_card.y + 12.0, 20.0, 20.0), 17.0, if m_on { TEXT } else { DIM });
-        c.text("Record microphone", r(m_card.x + 40.0, m_card.y + 10.0, 320.0, 24.0), 13.5, true, Al::L, if m_on { TEXT } else { SUB });
-        c.text(
-            if m_on { "On" } else { "Off" },
-            r(m_card.right() - 104.0, m_card.y + 10.0, 38.0, 24.0),
-            12.0,
-            true,
-            Al::R,
-            if m_on { C(0x40d87a, 1.0) } else { DIM },
-        );
-        self.toggle_tip(
-            c,
-            r(m_card.right() - 60.0, m_card.y + 10.0, 46.0, 24.0),
-            m_on,
-            Action::ToggleMic,
-            Some("Turn microphone recording on or off"),
-        );
+            // Card B: Microphone
+            let m_on = self.settings.mic;
+            let m_card = r(x0, y, col_w, 122.0);
+            c.fill(m_card, 10.0, C(0x161616, 1.0));
+            c.ring(m_card.grow(-0.5), 9.5, wa(if m_on { 0.14 } else { 0.07 }), 1.0);
+            c.icon(icons::MICROPHONE, r(m_card.x + 14.0, m_card.y + 12.0, 20.0, 20.0), 17.0, if m_on { TEXT } else { DIM });
+            c.text("Record microphone", r(m_card.x + 40.0, m_card.y + 10.0, 320.0, 24.0), 13.5, true, Al::L, if m_on { TEXT } else { SUB });
+            c.text(
+                if m_on { "On" } else { "Off" },
+                r(m_card.right() - 104.0, m_card.y + 10.0, 38.0, 24.0),
+                12.0,
+                true,
+                Al::R,
+                if m_on { C(0x40d87a, 1.0) } else { DIM },
+            );
+            self.toggle_tip(
+                c,
+                r(m_card.right() - 60.0, m_card.y + 10.0, 46.0, 24.0),
+                m_on,
+                Action::ToggleMic,
+                Some("Turn microphone recording on or off"),
+            );
 
-        c.text("Input device", r(m_card.x + 14.0, m_card.y + 44.0, 146.0, 30.0), 12.5, false, Al::L, if m_on { SUB } else { DIM });
-        let m_lbl = if !m_on {
-            "Disabled — click to enable microphone".into()
-        } else if self.settings.mic_device.is_empty() {
-            "Same as system".into()
-        } else {
-            self.mic_devs.iter().find(|d| d.0 == self.settings.mic_device).map_or(self.settings.mic_device.clone(), |d| d.1.clone())
-        };
-        self.btn_tip(
-            c,
-            r(m_card.x + 166.0, m_card.y + 44.0, 340.0, 30.0),
-            &m_lbl,
-            Some(if m_on { icons::MICROPHONE } else { icons::MICROPHONE_OFF }),
-            false,
-            false,
-            if m_on { Action::CycleMicDev } else { Action::ToggleMic },
-            Some(if m_on {
-                "Click to choose which microphone input to record"
+            c.text("Input device", r(m_card.x + 14.0, m_card.y + 44.0, 146.0, 30.0), 12.5, false, Al::L, if m_on { SUB } else { DIM });
+            let m_lbl = if !m_on {
+                "Disabled — click to enable microphone".into()
+            } else if self.settings.mic_device.is_empty() {
+                "Same as system".into()
             } else {
-                "Microphone recording is currently off. Click to enable"
-            }),
-        );
+                self.mic_devs.iter().find(|d| d.0 == self.settings.mic_device).map_or(self.settings.mic_device.clone(), |d| d.1.clone())
+            };
+            let m_rect = r(m_card.x + 166.0, m_card.y + 44.0, 360.0, 30.0);
+            let m_open = self.audio_dropdown.as_ref().is_some_and(|(w, _)| *w == AudioDropdown::MicDev);
+            self.dropdown_btn(
+                c,
+                m_rect,
+                &m_lbl,
+                if m_on { icons::MICROPHONE } else { icons::MICROPHONE_OFF },
+                m_open,
+                !m_on,
+                if m_on { Action::ToggleAudioDropdown(AudioDropdown::MicDev, m_rect) } else { Action::ToggleMic },
+                Some(if m_on {
+                    "Choose which microphone input to record"
+                } else {
+                    "Microphone recording is currently off. Click to enable"
+                }),
+            );
 
-        c.text(&format!("Mic volume: {}%", self.settings.mic_volume), r(m_card.x + 14.0, m_card.y + 84.0, 146.0, 26.0), 12.5, false, Al::L, if m_on { SUB } else { DIM });
-        let mbar = r(m_card.x + 166.0, m_card.y + 90.0, 340.0, 14.0);
-        let mf = self.settings.mic_volume as f32 / 200.0;
-        self.slider(c, mbar, mf, Action::MicVolSlider, Some("Microphone recording gain (0% – 200%)"));
-        y += 132.0;
+            c.text(&format!("Mic volume: {}%", self.settings.mic_volume), r(m_card.x + 14.0, m_card.y + 84.0, 146.0, 26.0), 12.5, false, Al::L, if m_on { SUB } else { DIM });
+            let mbar = r(m_card.x + 166.0, m_card.y + 90.0, 360.0, 14.0);
+            let mf = self.settings.mic_volume as f32 / 200.0;
+            self.slider(c, mbar, mf, Action::MicVolSlider, Some("Microphone recording gain (0% – 200%)"));
+            y += 132.0;
 
-        // Multi-track audio explanation & live status callout
-        let voice_sep_on = self.settings.desktop_audio && self.settings.sound_device.is_empty();
-        let card = r(x0, y, col_w, 74.0);
-        c.fill(card, 10.0, C(0x161616, 1.0));
-        c.ring(card.grow(-0.5), 9.5, if voice_sep_on { C(0x3fd87a, 0.25) } else { wa(0.10) }, 1.0);
-        c.icon(icons::ADJUSTMENTS_HORIZONTAL, r(card.x + 12.0, card.y + 10.0, 18.0, 18.0), 15.0, if voice_sep_on { C(0x40d87a, 1.0) } else { SUB });
-        c.text("Separate audio tracks (Game · Voice · Microphone)", r(card.x + 36.0, card.y + 9.0, 360.0, 20.0), 12.5, true, Al::L, TEXT);
-        let badge_txt = if voice_sep_on { "Voice split active" } else { "Voice split off" };
-        let badge_col = if voice_sep_on { C(0x40d87a, 1.0) } else { C(0xf5b942, 1.0) };
-        c.text(badge_txt, r(card.right() - 140.0, card.y + 9.0, 126.0, 20.0), 11.5, true, Al::R, badge_col);
-        c.text(
-            "If your friend was too loud, turn them down afterwards. Quantize records the game, the voice chat, and your",
-            r(card.x + 14.0, card.y + 32.0, card.w - 28.0, 18.0), 11.5, false, Al::L, SUB,
-        );
-        c.text(
-            "microphone as separate tracks. Voice chat gets its own track only while \"Sound device\" is \"Same as system\".",
-            r(card.x + 14.0, card.y + 49.0, card.w - 28.0, 18.0), 11.5, false, Al::L, SUB,
-        );
-        y += 90.0;
+            // Multi-track audio explanation & live status callout
+            let voice_sep_on = self.settings.desktop_audio && self.settings.sound_device.is_empty();
+            let card = r(x0, y, col_w, 74.0);
+            c.fill(card, 10.0, C(0x161616, 1.0));
+            c.ring(card.grow(-0.5), 9.5, if voice_sep_on { C(0x3fd87a, 0.25) } else { wa(0.10) }, 1.0);
+            c.icon(icons::ADJUSTMENTS_HORIZONTAL, r(card.x + 12.0, card.y + 10.0, 18.0, 18.0), 15.0, if voice_sep_on { C(0x40d87a, 1.0) } else { SUB });
+            c.text("Separate audio tracks (Game · Voice · Microphone)", r(card.x + 36.0, card.y + 9.0, 360.0, 20.0), 12.5, true, Al::L, TEXT);
+            let badge_txt = if voice_sep_on { "Voice split active" } else { "Voice split off" };
+            let badge_col = if voice_sep_on { C(0x40d87a, 1.0) } else { C(0xf5b942, 1.0) };
+            c.text(badge_txt, r(card.right() - 140.0, card.y + 9.0, 126.0, 20.0), 11.5, true, Al::R, badge_col);
+            c.text(
+                "If your friend was too loud, turn them down afterwards. Quantize records the game, the voice chat, and your",
+                r(card.x + 14.0, card.y + 32.0, card.w - 28.0, 18.0), 11.5, false, Al::L, SUB,
+            );
+            c.text(
+                "microphone as separate tracks. Voice chat gets its own track only while \"Sound device\" is \"Same as system\".",
+                r(card.x + 14.0, card.y + 49.0, card.w - 28.0, 18.0), 11.5, false, Al::L, SUB,
+            );
+            y += 90.0;
+        } else {
+            // Custom multi-track assignment card (1..=6 user-assigned PipeWire tracks)
+            let n_tracks = self.settings.audio_tracks.clamp(1, crate::audio::MAX_PARTS as u32) as usize;
+            let has_mic_track = self.settings.track_devices[..n_tracks].iter().any(|s| s.starts_with("mic:"));
+            let card_h = 46.0 + n_tracks as f32 * 40.0 + if has_mic_track { 38.0 } else { 0.0 } + 30.0;
+            let t_card = r(x0, y, col_w, card_h);
+            c.fill(t_card, 10.0, C(0x161616, 1.0));
+            c.ring(t_card.grow(-0.5), 9.5, C(0x3fd87a, 0.25), 1.0);
+            c.icon(icons::ADJUSTMENTS_HORIZONTAL, r(t_card.x + 14.0, t_card.y + 12.0, 18.0, 18.0), 16.0, C(0x40d87a, 1.0));
+            c.text(
+                &format!("Assigned audio tracks ({n_tracks} {})", if n_tracks == 1 { "track" } else { "tracks" }),
+                r(t_card.x + 38.0, t_card.y + 10.0, 320.0, 22.0),
+                13.5,
+                true,
+                Al::L,
+                TEXT,
+            );
+            c.text(
+                if n_tracks >= 2 { "Saved separately + full mix" } else { "Single track" },
+                r(t_card.right() - 210.0, t_card.y + 10.0, 196.0, 22.0),
+                11.5,
+                true,
+                Al::R,
+                C(0x40d87a, 1.0),
+            );
+
+            let mut ry = t_card.y + 42.0;
+            for i in 0..n_tracks {
+                let spec = self.settings.track_devices[i].clone();
+                let (lbl, ic) = self.track_spec_display(&spec);
+                let badge = r(t_card.x + 14.0, ry + 2.0, 74.0, 26.0);
+                c.fill(badge, 6.0, C(0x222222, 1.0));
+                c.text(&format!("Track {}", i + 1), badge, 12.0, true, Al::C, TEXT);
+
+                let dd_rect = r(t_card.x + 100.0, ry, (col_w - 116.0).min(460.0), 30.0);
+                let dd_open = self.audio_dropdown.as_ref().is_some_and(|(w, _)| *w == AudioDropdown::Track(i));
+                self.dropdown_btn(
+                    c,
+                    dd_rect,
+                    &lbl,
+                    ic,
+                    dd_open,
+                    false,
+                    Action::ToggleAudioDropdown(AudioDropdown::Track(i), dd_rect),
+                    Some("Click to assign an audio output, virtual channel, voice chat, or microphone to this track"),
+                );
+                ry += 40.0;
+            }
+
+            if has_mic_track {
+                c.text(&format!("Mic volume: {}%", self.settings.mic_volume), r(t_card.x + 14.0, ry + 4.0, 146.0, 26.0), 12.5, false, Al::L, SUB);
+                let mbar = r(t_card.x + 166.0, ry + 10.0, 360.0, 14.0);
+                let mf = self.settings.mic_volume as f32 / 200.0;
+                self.slider(c, mbar, mf, Action::MicVolSlider, Some("Microphone gain applied to microphone tracks (0% – 200%)"));
+                ry += 38.0;
+            }
+
+            c.text(
+                "Each track is recorded separately and mixed into Track 1 (Quantize) for universal playback; adjust levels anytime in Editor.",
+                r(t_card.x + 14.0, ry + 2.0, t_card.w - 28.0, 20.0),
+                11.0,
+                false,
+                Al::L,
+                SUB,
+            );
+            y += card_h + 16.0;
+        }
 
         // 4. Clips, Folder & Storage Limit
         heading(c, &mut y, "Clips & Storage");
@@ -2521,6 +2821,7 @@ impl UiState {
         match &ev.logical_key {
             WKey::Named(NamedKey::Escape) => {
                 if self.confirm_delete.is_some() { self.confirm_delete = None; }
+                else if self.audio_dropdown.is_some() { self.audio_dropdown = None; }
                 else if self.mixer_open { self.mixer_open = false; }
                 else if self.fullscreen { self.execute(Action::ToggleFullscreen, canvas); }
                 else if self.page == Page::Values { self.page = Page::Settings; }
@@ -2756,6 +3057,7 @@ impl ApplicationHandler for UiApp {
                         self.state.lib_scroll_target = (self.state.lib_scroll_target + dy).clamp(0.0, self.state.lib_max_scroll);
                     }
                     Page::Settings => {
+                        self.state.audio_dropdown = None;
                         self.state.set_scroll_target = (self.state.set_scroll_target + dy).clamp(0.0, self.state.set_max_scroll);
                     }
                     _ => {}
@@ -2967,10 +3269,36 @@ pub fn shots(out_dir: &Path, clips_dir: &Path) {
         st.player = None;
     }
 
-    // 4. Settings
+    // 4. Settings (Auto audio mode)
     st.page = Page::Settings;
+    st.out_devs = crate::audio::devices(false);
+    st.mic_devs = crate::audio::devices(true);
+    st.settings.audio_tracks = 0;
+    st.set_scroll = 360.0;
+    st.set_scroll_target = 360.0;
     st.draw(&mut canvas);
     let _ = canvas.save_png(&out_dir.join("settings.png"));
+
+    // 4b. Settings (Custom 4 audio tracks + open dropdown menu)
+    st.settings.audio_tracks = 4;
+    if st.out_devs.len() >= 3 {
+        st.settings.track_devices[0] = format!("sink:{}", st.out_devs[0].0);
+        st.settings.track_devices[1] = format!("sink:{}", st.out_devs[2].0);
+        st.settings.track_devices[2] = format!("sink:{}", st.out_devs[1].0);
+    }
+    if let Some((mic_id, _)) = st.mic_devs.last() {
+        st.settings.track_devices[3] = format!("mic:{mic_id}");
+    }
+    st.set_scroll = 410.0;
+    st.set_scroll_target = 410.0;
+    st.draw(&mut canvas);
+    // Open Track 2's dropdown at its exact rendered button rect
+    if let Some(h) = st.hits.iter().find(|h| matches!(h.action, Action::ToggleAudioDropdown(AudioDropdown::Track(1), _))) {
+        st.audio_dropdown = Some((AudioDropdown::Track(1), h.rect));
+    }
+    st.draw(&mut canvas);
+    let _ = canvas.save_png(&out_dir.join("settings_custom_tracks.png"));
+    st.audio_dropdown = None;
 
     // 5. Values
     st.page = Page::Values;

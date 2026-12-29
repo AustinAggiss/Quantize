@@ -239,6 +239,8 @@ const SAFE: u32 = 20;
 const KEY: u32 = 0x100;
 const SYNC: Duration = Duration::from_secs(2);
 
+const MAX_SOUND: usize = audio::MAX_PARTS + 1;
+
 struct Writer {
     s: Setup,
     data: File,
@@ -248,7 +250,7 @@ struct Writer {
     batch: Vec<Frame>,
     first: u64,
     next: u64,
-    sound: Option<[u64; 4]>,
+    sound: Option<[u64; MAX_SOUND]>,
     sound_first: u64,
     parts: bool,
     games: Vec<(Option<String>, u32)>,
@@ -394,17 +396,18 @@ impl Writer {
                 let (got, f) = rings[0].range((d0 + FRAME - 1).div_euclid(FRAME).max(0) as u64, to);
                 if !f.is_empty() {
                     entry(&mut self.notes, LEAD, (((got as i64 * FRAME - d0).max(0) * 1000 + RATE / 2) / RATE) as u32, 0);
-                    self.sound = Some([got; 4]);
+                    self.sound = Some([got; MAX_SOUND]);
                     self.sound_first = got;
                 }
             }
             if let Some(at) = &mut self.sound {
-                if !self.parts && rings.len() >= 4 {
+                if !self.parts && rings.len() >= 3 {
                     self.parts = true;
-                    *at = [at[0]; 4];
+                    *at = [at[0]; MAX_SOUND];
                     entry(&mut self.notes, PARTS, (at[0] - self.sound_first) as u32, 0);
                 }
-                for (i, r) in rings.iter().take(if self.parts { 4 } else { 1 }).enumerate() {
+                let lim = if self.parts { rings.len().min(MAX_SOUND) } else { 1 };
+                for (i, r) in rings.iter().take(lim).enumerate() {
                     let (got, frames) = r.range(at[i], to);
                     let lost = if frames.is_empty() { 0 } else { got - at[i] };
                     for _ in 0..lost {
@@ -535,7 +538,7 @@ struct Listed {
     video: Track,
     lengths: Vec<(u32, u32)>,
     keys: Vec<u32>,
-    sound: [Track; 4],
+    sound: [Track; MAX_SOUND],
     lead: u32,
     parts: Option<u32>,
     game: Option<String>,
@@ -573,7 +576,7 @@ fn read_list(b: &[u8], limit: u64) -> Option<Listed> {
         at += 12;
         let track = kind & 0xff;
         match track {
-            0..=4 => {
+            0..=7 => {
                 if size == 0 || f.end + size as u64 > limit || number as u64 > LONGEST * f.fps as u64 {
                     break;
                 }
@@ -616,14 +619,17 @@ fn read_list(b: &[u8], limit: u64) -> Option<Listed> {
 }
 
 impl Listed {
-    fn tracks(&self) -> Vec<(Track, &'static str)> {
+    fn tracks(&self) -> Vec<(Track, String)> {
         let mut v = vec![];
         if self.sound[0].sizes.is_empty() {
             return v;
         }
-        v.push((self.sound[0].clone(), "Quantize"));
+        v.push((self.sound[0].clone(), "Quantize".into()));
         if let Some(from) = self.parts {
             for (i, own) in self.sound[1..].iter().enumerate() {
+                if own.sizes.is_empty() {
+                    continue;
+                }
                 let mut t = if i == 0 { self.sound[0].cut(from as usize) } else { Track::default() };
                 while i > 0 && (t.sizes.len() as u32) < from {
                     let n = (from - t.sizes.len() as u32).min(SILENT as u32);
@@ -633,7 +639,8 @@ impl Listed {
                 t.sizes.extend(&own.sizes);
                 t.runs.extend(&own.runs);
                 if t.sound() {
-                    v.push((t, audio::PARTS[i]));
+                    let lbl = audio::PARTS.get(i).map(|s| (*s).to_string()).unwrap_or_else(|| format!("Track {}", i + 1));
+                    v.push((t, lbl));
                 }
             }
             if v.len() < 3 {
