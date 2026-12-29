@@ -174,7 +174,7 @@ fn clip_audio(sh: &audio::AudioShared, first: u64, last: u64, fps: u32) -> Vec<m
     let names = sh.track_names.lock().unwrap().clone();
     let custom = sh.custom_mode.load(Ordering::Relaxed);
     let mut v: Vec<mp4::AudioInfo> = sh.rings.lock().unwrap().iter().enumerate().map(|(i, ring)| {
-        let name = names.get(i).cloned().unwrap_or_else(|| if i == 0 { "Quantize".into() } else { format!("Track {i}") });
+        let name = names.get(i).cloned().unwrap_or_else(|| if i == 0 { "Full Mix".into() } else { format!("Track {i}") });
         let (got, frames) = ring.range(k_start, k_end);
         let lead_ms = (((got as i64 * FRAME - d0).max(0) * 1000 + RATE / 2) / RATE) as u32;
         mp4::AudioInfo { frames, lead_ms, bitrate: audio::AAC_BITRATE, name }

@@ -426,10 +426,17 @@ fn track(t: &[u8], movie: u32, size: u64) -> io::Result<Option<Track>> {
         }
     }
     let frame = if video { (be32(tkhd, m + 36)?, be32(tkhd, m + 40)?) } else { (0, 0) };
-    let name_bytes = h.get(24..).unwrap_or(&[]).split(|b| *b == 0).next().unwrap_or(&[]);
-    let name_str = String::from_utf8_lossy(name_bytes).into_owned();
+    let hdlr_bytes = h.get(24..).unwrap_or(&[]).split(|b| *b == 0).next().unwrap_or(&[]);
+    let udta_str = find(t, b"udta")
+        .and_then(|(_, u)| find(u, b"name"))
+        .map(|(_, n)| {
+            let trimmed = n.split(|b| *b == 0).next().unwrap_or(n);
+            String::from_utf8_lossy(trimmed).trim().to_string()
+        })
+        .filter(|s| !s.is_empty());
+    let name_str = udta_str.unwrap_or_else(|| String::from_utf8_lossy(hdlr_bytes).into_owned());
     let disabled = !video && be32(tkhd, 0).map_or(false, |f| f & 1 == 0);
-    let part = PARTS.iter().position(|p| p.as_bytes() == name_bytes).filter(|_| disabled);
+    let part = PARTS.iter().position(|p| *p == name_str).filter(|_| disabled);
     Ok(Some(Track { video, part, name: name_str, disabled, scale, size: frame, hdlr: hdlr.to_vec(), head, stsd, tkhd_matrix, samples, zero, own: vec![], sets: vec![] }))
 }
 
@@ -861,6 +868,9 @@ fn write_tracks(src: &mut File, out: &Path, ftyp: &[u8], tracks: &[Track]) -> io
                             });
                         });
                     });
+                    if !t.video {
+                        crate::mp4::udta_name(m, &t.name);
+                    }
                 });
             }
         });
@@ -1035,11 +1045,11 @@ mod tests {
         assert!(std::fs::metadata(&share_out).unwrap().len() < 10 * 1_000_000);
         let _ = std::fs::remove_file(&share_out);
 
-        // 3. Custom 4-track MP4 indexing & Smart-Cut remix
+        // 3. Custom 4-track MP4 indexing, external-player track titles (`udta -> name`), & Smart-Cut remix
         let custom_src = dir.join("custom4.mp4");
         let custom_cut = dir.join("custom4_cut.mp4");
         let audio4 = vec![
-            AudioInfo { frames: audio[0].frames.clone(), lead_ms: 0, bitrate: AAC_BITRATE, name: "Quantize".into() },
+            AudioInfo { frames: audio[0].frames.clone(), lead_ms: 0, bitrate: AAC_BITRATE, name: "Full Mix".into() },
             AudioInfo { frames: audio[0].frames.clone(), lead_ms: 0, bitrate: AAC_BITRATE, name: "Games".into() },
             AudioInfo { frames: audio[0].frames.clone(), lead_ms: 0, bitrate: AAC_BITRATE, name: "VOIP".into() },
             AudioInfo { frames: audio[0].frames.clone(), lead_ms: 0, bitrate: AAC_BITRATE, name: "Media".into() },
@@ -1051,10 +1061,51 @@ mod tests {
         let mut parts4: Vec<(usize, &str)> = tr4.iter().filter_map(|t| t.part.map(|p| (p, t.name.as_str()))).collect();
         parts4.sort_by_key(|(p, _)| *p);
         assert_eq!(parts4, vec![(0, "Games"), (1, "VOIP"), (2, "Media"), (3, "Easy Effects Source")]);
+
+        // Verify ffprobe sees every track title (TAG:title from `udta -> name`) for external players (VLC, mpv, Haruna)
+        let probe_titles = |path: &Path| -> Vec<String> {
+            let out = std::process::Command::new("ffprobe")
+                .args(["-v", "error", "-select_streams", "a", "-show_entries", "stream_tags=title", "-of", "csv=p=0"])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).lines().map(|s| s.trim().to_string()).collect()
+        };
+        let src_titles = probe_titles(&custom_src);
+        assert_eq!(src_titles, vec!["Games", "VOIP", "Media", "Easy Effects Source", "Full Mix"]);
+        if let Ok(mpv_out) = std::process::Command::new("mpv")
+            .args(["--no-config", "--vo=null", "--ao=null", "--frames=0"])
+            .arg(&custom_src)
+            .output()
+        {
+            let txt = format!("{}{}", String::from_utf8_lossy(&mpv_out.stdout), String::from_utf8_lossy(&mpv_out.stderr));
+            println!("mpv track listing:\n{txt}");
+            for expected in ["'Games'", "'VOIP'", "'Media'", "'Easy Effects Source'", "'Full Mix'"] {
+                assert!(txt.contains(expected), "mpv did not display track title {expected}:\n{txt}");
+            }
+        }
+
         let snd4 = Sound { gain: 1.0, parts: [1.0, 0.4, 0.0, 0.8, 1.0, 1.0], ..Sound::SAME };
         cut(&custom_src, &custom_cut, 0.5, 2.5, &snd4).unwrap();
         let (_w4, _h4, _fps4, dur4, at4) = crate::media::probe(&custom_cut).unwrap();
-        assert!(at4 >= 1 && (dur4 - 2.0).abs() < 0.35, "4-track custom remix failed: at={at4} dur={dur4:.2}s");
+        assert!(at4 == 5 && (dur4 - 2.0).abs() < 0.35, "4-track custom remix failed: at={at4} dur={dur4:.2}s");
+        let cut_titles = probe_titles(&custom_cut);
+        assert_eq!(cut_titles, vec!["Games", "VOIP", "Media", "Easy Effects Source", "Full Mix"]);
+
+        // Also test native-res streaming Player & single-pass strip on this clip
+        let mut pl = crate::media::Player::open(&custom_src, 0.0).unwrap();
+        assert_eq!((pl.w, pl.h), (w, h));
+        println!("Streaming Player opened {}x{} @ {:.0}fps via {}", pl.w, pl.h, pl.fps, pl.hw_decoder);
+        let strip_imgs = crate::media::strip(&custom_src, 180, 6);
+        assert!(strip_imgs.iter().all(|x| x.is_some()), "single-pass strip failed");
+        pl.step_frame(1);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        pl.tick();
+        let mut view: crate::media::OcVFrameView = unsafe { std::mem::zeroed() };
+        assert!(pl.frame_view_for_test(&mut view));
+        assert_eq!((view.w, view.h), (w, h), "expected full native resolution frame");
+        drop(pl);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

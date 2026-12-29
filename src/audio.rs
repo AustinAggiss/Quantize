@@ -133,7 +133,7 @@ impl AudioShared {
                 first: 0,
                 max: (seconds as i64 * RATE / FRAME + 2) as usize,
             }]),
-            track_names: Mutex::new(vec!["Quantize".into(), "Game".into(), "Voice".into(), "Microphone".into()]),
+            track_names: Mutex::new(vec!["Full Mix".into(), "Game".into(), "Voice".into(), "Microphone".into()]),
             custom_mode: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             resyncs: AtomicU32::new(0),
@@ -554,7 +554,7 @@ pub fn run_custom(sh: Arc<AudioShared>, start_ns: i64, specs: &[String]) -> Resu
 
     let sinks = devices(false);
     let mics = devices(true);
-    let mut names = vec!["Quantize".to_string()];
+    let mut names = vec![if n == 1 { spec_label(&specs[0], &sinks, &mics, 0) } else { "Full Mix".to_string() }];
     let mut seen: HashMap<String, usize> = HashMap::new();
     for (i, sp) in specs.iter().take(n).enumerate() {
         let base = spec_label(sp, &sinks, &mics, i);

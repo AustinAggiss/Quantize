@@ -10,11 +10,39 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 #[repr(C)]
 struct OcAudioOutOpaque {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct OcVPlayOpaque {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct OcVFrameView {
+    pub pts: f64,
+    pub w: u32,
+    pub h: u32,
+    pub fmt: c_int,
+    pub full_range: c_int,
+    pub bt709: c_int,
+    pub p0: *const u8,
+    pub p1: *const u8,
+    pub p2: *const u8,
+    pub stride0: c_int,
+    pub stride1: c_int,
+    pub stride2: c_int,
+    pub serial: u64,
+}
+
+#[repr(C)]
+pub struct OcGlOpaque {
     _private: [u8; 0],
 }
 
@@ -23,6 +51,7 @@ type OcProgressCb = extern "C" fn(frac: f32, userdata: *mut c_void);
 extern "C" {
     fn oc_media_probe(path: *const c_char, w: *mut u32, h: *mut u32, fps: *mut f64, dur: *mut f64, atracks: *mut u32) -> c_int;
     fn oc_media_thumb(path: *const c_char, target_w: u32, seek_sec: f64, out_rgba: *mut *mut u8, out_w: *mut u32, out_h: *mut u32, out_dur: *mut f64) -> c_int;
+    fn oc_media_strip(path: *const c_char, target_w: u32, n: u32, out_rgbas: *mut *mut u8, out_w: *mut u32, out_h: *mut u32) -> c_int;
     fn oc_media_free(p: *mut c_void);
     fn oc_media_decode_audio(path: *const c_char, audio_idx: c_int, start_s: f64, end_s: f64, out_pcm: *mut *mut f32, out_frames: *mut usize) -> c_int;
     fn oc_media_waveform(path: *const c_char, audio_idx: c_int, out_bins: *mut f32, n_bins: u32) -> c_int;
@@ -46,6 +75,39 @@ extern "C" {
     fn oc_audio_out_control(o: *mut OcAudioOutOpaque, playing: c_int, seek_s: f64, vol: f32, gain: f32, g0: f32, g1: f32, g2: f32, loop_a: f64, loop_b: f64);
     fn oc_audio_out_pos(o: *mut OcAudioOutOpaque) -> f64;
     fn oc_audio_out_close(o: *mut OcAudioOutOpaque);
+
+    fn oc_vplay_open(path: *const c_char) -> *mut OcVPlayOpaque;
+    fn oc_vplay_hw_name(vp: *mut OcVPlayOpaque) -> *const c_char;
+    fn oc_vplay_set_loop(vp: *mut OcVPlayOpaque, loop_a: f64, loop_b: f64);
+    fn oc_vplay_seek(vp: *mut OcVPlayOpaque, target_s: f64, exact: c_int);
+    fn oc_vplay_advance(vp: *mut OcVPlayOpaque, clock_s: f64) -> c_int;
+    fn oc_vplay_lock_frame(vp: *mut OcVPlayOpaque, out: *mut OcVFrameView) -> c_int;
+    fn oc_vplay_unlock_frame(vp: *mut OcVPlayOpaque);
+    fn oc_vplay_copy_rgba(vp: *mut OcVPlayOpaque, max_w: u32, out_rgba: *mut *mut u8, out_w: *mut u32, out_h: *mut u32) -> c_int;
+    fn oc_vplay_close(vp: *mut OcVPlayOpaque);
+
+    pub fn oc_gl_create_wayland(wl_display: *mut c_void, wl_surface: *mut c_void, w: c_int, h: c_int) -> *mut OcGlOpaque;
+    pub fn oc_gl_create_x11(x_display: *mut c_void, x_window: libc::c_ulong, w: c_int, h: c_int) -> *mut OcGlOpaque;
+    pub fn oc_gl_resize(g: *mut OcGlOpaque, w: c_int, h: c_int);
+    pub fn oc_gl_upload_ui(g: *mut OcGlOpaque, rgba: *const u8, w: u32, h: u32);
+    pub fn oc_gl_upload_video(
+        g: *mut OcGlOpaque,
+        serial: u64,
+        w: u32,
+        h: u32,
+        fmt: c_int,
+        full_range: c_int,
+        bt709: c_int,
+        p0: *const u8,
+        s0: c_int,
+        p1: *const u8,
+        s1: c_int,
+        p2: *const u8,
+        s2: c_int,
+    );
+    pub fn oc_gl_clear_video(g: *mut OcGlOpaque);
+    pub fn oc_gl_present(g: *mut OcGlOpaque, has_video: c_int, vx: f32, vy: f32, vw: f32, vh: f32, vrad: f32);
+    pub fn oc_gl_destroy(g: *mut OcGlOpaque);
 }
 
 #[derive(Clone)]
@@ -143,6 +205,29 @@ pub fn thumb_at(path: &Path, target_w: u32, seek_sec: f64) -> (Option<Img>, Opti
 
 pub fn thumb(path: &Path, target_w: u32) -> (Option<Img>, Option<f64>) {
     thumb_at(path, target_w, 0.5)
+}
+
+/// Extract `count` thumbnails across the clip in a single file open (fast Editor timeline strip).
+pub fn strip(path: &Path, target_w: u32, count: usize) -> Vec<Option<Img>> {
+    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else { return vec![None; count] };
+    let mut ptrs = vec![std::ptr::null_mut::<u8>(); count];
+    let (mut w, mut h) = (0u32, 0u32);
+    let rc = unsafe { oc_media_strip(c.as_ptr(), target_w, count as u32, ptrs.as_mut_ptr(), &mut w, &mut h) };
+    if rc != 0 || w == 0 || h == 0 {
+        return vec![None; count];
+    }
+    let len = (w * h * 4) as usize;
+    ptrs.into_iter()
+        .map(|ptr| {
+            if ptr.is_null() {
+                None
+            } else {
+                let px = unsafe { std::slice::from_raw_parts(ptr, len).to_vec() };
+                unsafe { oc_media_free(ptr as *mut c_void) };
+                Some(Img::new(w, h, px))
+            }
+        })
+        .collect()
 }
 
 pub fn waveform(path: &Path, bins: usize) -> Vec<f32> {
@@ -342,6 +427,7 @@ pub struct Player {
     pub w: u32,
     pub h: u32,
     pub fps: f64,
+    pub hw_decoder: String,
     pub playing: bool,
     pub pos: f64,
     pub volume: f32,
@@ -354,17 +440,26 @@ pub struct Player {
     pub loop_b: f64,
     pub frame: Option<Img>,
     last_tick: Instant,
-    last_decoded_t: f64,
     audio: *mut OcAudioOutOpaque,
-    frame_slot: Arc<Mutex<Option<(f64, Img)>>>,
-    decoding: Arc<Mutex<bool>>,
+    audio_ready: Arc<AtomicBool>,
+    video: *mut OcVPlayOpaque,
+    cached_rgba_serial: u64,
 }
 
 impl Player {
     pub fn open(path: &Path, volume: f32) -> Option<Self> {
         let (w, h, fps, dur, _at) = probe(path)?;
         let dur = dur.max(0.1);
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let video = unsafe { oc_vplay_open(c_path.as_ptr()) };
+        let hw_decoder = if !video.is_null() {
+            unsafe { std::ffi::CStr::from_ptr(oc_vplay_hw_name(video)).to_string_lossy().into_owned() }
+        } else {
+            "CPU".into()
+        };
+
         let audio = unsafe { oc_audio_out_open() };
+        let audio_ready = Arc::new(AtomicBool::new(false));
         let mut parts_present = [false; crate::audio::MAX_PARTS];
         let mut part_names: [String; crate::audio::MAX_PARTS] = [
             "Game".into(),
@@ -404,8 +499,10 @@ impl Player {
         if !audio.is_null() {
             let p_clone = path.to_path_buf();
             let audio_addr = audio as usize;
+            let ready = audio_ready.clone();
             std::thread::spawn(move || {
                 let o = audio_addr as *mut OcAudioOutOpaque;
+                let mut loaded_any = false;
                 if let Ok(c) = CString::new(p_clone.as_os_str().as_bytes()) {
                     if has_parts {
                         for k in 0..crate::audio::MAX_PARTS {
@@ -413,6 +510,7 @@ impl Player {
                                 let (mut ptr, mut frames) = (std::ptr::null_mut(), 0usize);
                                 if unsafe { oc_media_decode_audio(c.as_ptr(), aidx, 0.0, 0.0, &mut ptr, &mut frames) } == 0 {
                                     unsafe { oc_audio_out_set_track(o, (k + 1) as c_int, ptr, frames, 1) };
+                                    if frames > 0 { loaded_any = true; }
                                 }
                             }
                         }
@@ -421,19 +519,23 @@ impl Player {
                         let aidx = track_indices[0].unwrap_or(-1);
                         if unsafe { oc_media_decode_audio(c.as_ptr(), aidx, 0.0, 0.0, &mut ptr, &mut frames) } == 0 {
                             unsafe { oc_audio_out_set_track(o, 0, ptr, frames, 0) };
+                            if frames > 0 { loaded_any = true; }
                         }
                     }
+                }
+                if loaded_any {
+                    ready.store(true, Ordering::Release);
                 }
             });
         }
 
-        let (img, _) = thumb_at(path, 960, 0.0);
         let pl = Player {
             path: path.to_path_buf(),
             duration: dur,
             w,
             h,
-            fps,
+            fps: if fps.is_finite() && fps > 1.0 { fps } else { 60.0 },
+            hw_decoder,
             playing: true,
             pos: 0.0,
             volume,
@@ -444,18 +546,21 @@ impl Player {
             part_names,
             loop_a: 0.0,
             loop_b: dur,
-            frame: img,
+            frame: None,
             last_tick: Instant::now(),
-            last_decoded_t: 0.0,
             audio,
-            frame_slot: Arc::new(Mutex::new(None)),
-            decoding: Arc::new(Mutex::new(false)),
+            audio_ready,
+            video,
+            cached_rgba_serial: 0,
         };
         pl.sync_audio(Some(0.0));
         Some(pl)
     }
 
     pub fn sync_audio(&self, seek: Option<f64>) {
+        if !self.video.is_null() {
+            unsafe { oc_vplay_set_loop(self.video, self.loop_a, self.loop_b) };
+        }
         if self.audio.is_null() { return; }
         let vol = if self.muted { 0.0 } else { self.volume };
         unsafe {
@@ -483,56 +588,150 @@ impl Player {
         self.sync_audio(Some(self.pos));
     }
 
+    /// Exact frame seek (click on seek bar, release trim handle, or frame step).
     pub fn seek(&mut self, t: f64) {
         self.pos = t.clamp(0.0, self.duration);
         self.last_tick = Instant::now();
         self.sync_audio(Some(self.pos));
-        self.request_frame(self.pos);
+        if !self.video.is_null() {
+            unsafe { oc_vplay_seek(self.video, self.pos, 1) };
+        }
     }
 
-    pub fn tick(&mut self) -> bool {
-        let mut changed = false;
-        if let Some((t, img)) = self.frame_slot.lock().unwrap().take() {
-            self.frame = Some(img);
-            self.last_decoded_t = t;
-            changed = true;
+    /// Instant keyframe-aligned scrub while dragging seek bar or trim handles.
+    pub fn scrub(&mut self, t: f64) {
+        self.pos = t.clamp(0.0, self.duration);
+        self.last_tick = Instant::now();
+        self.sync_audio(Some(self.pos));
+        if !self.video.is_null() {
+            unsafe { oc_vplay_seek(self.video, self.pos, 0) };
         }
+    }
+
+    /// Step forward or backward by `delta` native video frames (pauses playback automatically).
+    pub fn step_frame(&mut self, delta: i32) {
+        self.playing = false;
+        let step = 1.0 / self.fps.max(1.0);
+        let next = (self.pos + delta as f64 * step).clamp(0.0, (self.duration - step * 0.25).max(0.0));
+        self.seek(next);
+    }
+
+    /// Advance playback clock (synced to PipeWire hardware audio clock when active) and pop ready video frame.
+    /// Returns `true` if a new video frame or playback position needs presentation.
+    pub fn tick(&mut self) -> bool {
         let dt = self.last_tick.elapsed().as_secs_f64();
         self.last_tick = Instant::now();
+        let mut changed = false;
+
         if self.playing {
-            self.pos += dt;
+            if !self.audio.is_null() && self.audio_ready.load(Ordering::Acquire) {
+                let apos = unsafe { oc_audio_out_pos(self.audio) };
+                if apos.is_finite() && apos >= 0.0 && apos <= self.duration + 0.1 {
+                    if (apos - self.pos).abs() > 0.001 {
+                        self.pos = apos.clamp(self.loop_a, self.loop_b.max(self.loop_a));
+                        changed = true;
+                    }
+                } else {
+                    self.pos += dt;
+                    changed = true;
+                }
+            } else {
+                self.pos += dt;
+                changed = true;
+            }
             if self.pos >= self.loop_b {
                 self.pos = self.loop_a;
                 self.sync_audio(Some(self.pos));
+                if !self.video.is_null() {
+                    unsafe { oc_vplay_seek(self.video, self.loop_a, 1) };
+                }
+                changed = true;
             }
-            if (self.pos - self.last_decoded_t).abs() >= (1.0 / 24.0) {
-                self.request_frame(self.pos);
+        }
+
+        if !self.video.is_null() {
+            let popped = unsafe { oc_vplay_advance(self.video, self.pos) } != 0;
+            if popped {
+                changed = true;
             }
-            changed = true;
         }
         changed
     }
 
-    fn request_frame(&self, t: f64) {
-        let mut busy = self.decoding.lock().unwrap();
-        if *busy { return; }
-        *busy = true;
-        drop(busy);
-        let path = self.path.clone();
-        let slot = self.frame_slot.clone();
-        let dec = self.decoding.clone();
-        std::thread::spawn(move || {
-            let (img, _) = thumb_at(&path, 960, t);
-            if let Some(img) = img {
-                *slot.lock().unwrap() = Some((t, img));
-            }
-            *dec.lock().unwrap() = false;
-        });
+    /// Upload current native-resolution NV12/YUV420P frame directly to GPU textures (zero RGBA copy).
+    pub fn upload_to_gl(&self, gl: *mut OcGlOpaque) -> bool {
+        if gl.is_null() || self.video.is_null() {
+            return false;
+        }
+        let mut view: OcVFrameView = unsafe { std::mem::zeroed() };
+        if unsafe { oc_vplay_lock_frame(self.video, &mut view) } == 0 {
+            return false;
+        }
+        unsafe {
+            oc_gl_upload_video(
+                gl,
+                view.serial,
+                view.w,
+                view.h,
+                view.fmt,
+                view.full_range,
+                view.bt709,
+                view.p0,
+                view.stride0,
+                view.p1,
+                view.stride1,
+                view.p2,
+                view.stride2,
+            );
+            oc_vplay_unlock_frame(self.video);
+        }
+        true
+    }
+
+    /// Software RGBA fallback (used only for headless `--shots` or when EGL is unavailable).
+    pub fn refresh_rgba_fallback(&mut self, max_w: u32) -> Option<Img> {
+        if self.video.is_null() {
+            return self.frame.clone();
+        }
+        let mut view: OcVFrameView = unsafe { std::mem::zeroed() };
+        let cur_serial = if unsafe { oc_vplay_lock_frame(self.video, &mut view) } != 0 {
+            let s = view.serial;
+            unsafe { oc_vplay_unlock_frame(self.video) };
+            s
+        } else {
+            return self.frame.clone();
+        };
+        if cur_serial != 0 && cur_serial == self.cached_rgba_serial && self.frame.is_some() {
+            return self.frame.clone();
+        }
+        let (mut ptr, mut w, mut h) = (std::ptr::null_mut(), 0u32, 0u32);
+        if unsafe { oc_vplay_copy_rgba(self.video, max_w, &mut ptr, &mut w, &mut h) } == 0 && !ptr.is_null() && w > 0 && h > 0 {
+            let len = (w * h * 4) as usize;
+            let px = unsafe { std::slice::from_raw_parts(ptr, len).to_vec() };
+            unsafe { oc_media_free(ptr as *mut c_void) };
+            self.cached_rgba_serial = cur_serial;
+            self.frame = Some(Img::new(w, h, px));
+        }
+        self.frame.clone()
+    }
+
+    #[cfg(test)]
+    pub fn frame_view_for_test(&self, out: &mut OcVFrameView) -> bool {
+        if self.video.is_null() { return false; }
+        let ok = unsafe { oc_vplay_lock_frame(self.video, out) } != 0;
+        if ok {
+            unsafe { oc_vplay_unlock_frame(self.video) };
+        }
+        ok
     }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
+        if !self.video.is_null() {
+            unsafe { oc_vplay_close(self.video) };
+            self.video = std::ptr::null_mut();
+        }
         if !self.audio.is_null() {
             unsafe { oc_audio_out_close(self.audio) };
             self.audio = std::ptr::null_mut();
@@ -564,6 +763,67 @@ mod tests {
         assert_eq!(std::fs::read(&clip).unwrap(), b"hello quantize trash");
         assert!(!trashed[0].exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn native_3440x1440_nvdec_playback_speed() {
+        let dir = std::env::temp_dir().join(format!("quantize-3440-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("ultrawide_3440x1440_60fps.mp4");
+        let st = Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=3440x1440:rate=60:duration=2",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+                "-c:v", "h264_nvenc", "-preset", "p4", "-pix_fmt", "nv12",
+                "-c:a", "aac", "-b:a", "160k",
+            ])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(st.success(), "ffmpeg failed to create 3440x1440 test clip");
+
+        let t_open = Instant::now();
+        let pl = Player::open(&clip, 0.0).expect("Player::open failed");
+        let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!((pl.w, pl.h), (3440, 1440));
+        println!("Opened 3440x1440@60fps in {open_ms:.1} ms via {}", pl.hw_decoder);
+
+        // Measure pure native-res streaming decode throughput across 90 frames
+        let t0 = Instant::now();
+        let mut decoded = 0usize;
+        let mut last_serial = 0u64;
+        for f in 0..90 {
+            let target = f as f64 / 60.0;
+            let deadline = Instant::now() + std::time::Duration::from_millis(200);
+            while Instant::now() < deadline {
+                unsafe { oc_vplay_advance(pl.video, target) };
+                let mut v: OcVFrameView = unsafe { std::mem::zeroed() };
+                if pl.frame_view_for_test(&mut v) && v.serial != last_serial {
+                    assert_eq!((v.w, v.h), (3440, 1440));
+                    last_serial = v.serial;
+                    decoded += 1;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        let fps = decoded as f64 / secs;
+        println!("Native 3440x1440 streaming decode ({}): {decoded} frames in {:.2}s = {fps:.1} fps", pl.hw_decoder, secs);
+        assert!(fps >= 60.0, "expected >= 60 fps native 3440x1440 decode, got {fps:.1} fps");
+
+        // Measure single-pass 12-frame Editor strip extraction
+        let ts = Instant::now();
+        let st_imgs = strip(&clip, 180, 12);
+        let strip_ms = ts.elapsed().as_secs_f64() * 1000.0;
+        println!("Single-pass 12-frame 3440x1440 Editor strip: {strip_ms:.1} ms ({} frames)", st_imgs.iter().filter(|x| x.is_some()).count());
+        assert!(st_imgs.iter().all(|x| x.is_some()));
+
+        drop(pl);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

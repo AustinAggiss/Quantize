@@ -162,6 +162,7 @@ enum Action {
     PlayPause,
     SeekBar,
     StepSec(f64),
+    StepFrame(i32),
     PrevClip,
     NextClip,
     ToggleMute,
@@ -319,6 +320,8 @@ struct UiState {
 
     // Player & Editor
     player: Option<Player>,
+    gpu_video: bool,
+    video_rect: Option<(R, f32)>,
     trim_a: f64,
     trim_b: f64,
     strip: Vec<Option<Img>>,
@@ -436,6 +439,8 @@ impl UiState {
             last_ipc: Instant::now() - Duration::from_secs(10),
             ipc_busy: false,
             player: None,
+            gpu_video: false,
+            video_rect: None,
             trim_a: 0.0,
             trim_b: 1.0,
             strip: vec![],
@@ -653,15 +658,10 @@ impl UiState {
         self.strip = vec![None; STRIP];
         self.waveform = vec![0.0; 120];
         let p = path.to_path_buf();
-        let dur = self.player.as_ref().map_or(10.0, |pl| pl.duration);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let wf = media::waveform(&p, 120);
-            let mut imgs = Vec::with_capacity(STRIP);
-            for i in 0..STRIP {
-                let t = (i as f64 + 0.5) * dur / STRIP as f64;
-                imgs.push(media::thumb_at(&p, 180, t).0);
-            }
+            let imgs = media::strip(&p, 180, STRIP);
             let _ = tx.send(WorkerMsg::Strip(p, imgs, wf));
         });
     }
@@ -1008,6 +1008,11 @@ impl UiState {
                     pl.seek(t);
                 }
             }
+            Action::StepFrame(df) => {
+                if let Some(ref mut pl) = self.player {
+                    pl.step_frame(df);
+                }
+            }
             Action::PrevClip | Action::NextClip => {
                 let vis = self.visible_clips();
                 if let Some(cur) = self.player.as_ref().map(|p| p.path.clone()) {
@@ -1346,6 +1351,7 @@ impl UiState {
             self.mo.busy = true;
         }
         self.hits.clear();
+        self.video_rect = None;
         c.clear(FRAME);
 
         // An open list or dialog covers what is below it: nothing there reacts to the mouse.
@@ -1664,23 +1670,26 @@ impl UiState {
             self.page = Page::Library;
             return;
         };
-        let (path, dur, pos, playing, muted, vol, parts_present, part_gains, part_names, frame) = (
-            pl.path.clone(), pl.duration, pl.pos, pl.playing, pl.muted, pl.volume,
-            pl.parts_present, pl.part_gains, pl.part_names.clone(), pl.frame.clone(),
+        let (path, vw, vh, vfps, hw, dur, pos, playing, muted, vol, parts_present, part_gains, part_names) = (
+            pl.path.clone(), pl.w, pl.h, pl.fps, pl.hw_decoder.clone(), pl.duration, pl.pos, pl.playing, pl.muted, pl.volume,
+            pl.parts_present, pl.part_gains, pl.part_names.clone(),
         );
         let pad = if self.fullscreen { 0.0 } else { 16.0 };
         // Below the picture: 12 + the bar 14 + 8 + the buttons 34 + 16.
         let vid_h = area.h - 84.0 - pad;
         let vid = r(area.x + pad, area.y + pad, area.w - 2.0 * pad, vid_h.max(120.0));
+        let vrad = if self.fullscreen { 0.0 } else { 8.0 };
 
         c.fill(vid, if self.fullscreen { 0.0 } else { 10.0 }, C(0x050505, 1.0));
-        if let Some(ref img) = frame {
-            // Fit aspect ratio cleanly inside `vid`
-            let ar = img.w as f32 / img.h.max(1) as f32;
-            let (mut dw, mut dh) = (vid.w, vid.w / ar);
-            if dh > vid.h { dh = vid.h; dw = dh * ar; }
-            let dst = r(vid.x + (vid.w - dw) * 0.5, vid.y + (vid.h - dh) * 0.5, dw, dh);
-            c.image(img, dst, if self.fullscreen { 0.0 } else { 8.0 });
+        let ar = vw.max(1) as f32 / vh.max(1) as f32;
+        let (mut dw, mut dh) = (vid.w, vid.w / ar);
+        if dh > vid.h { dh = vid.h; dw = dh * ar; }
+        let dst = r(vid.x + (vid.w - dw) * 0.5, vid.y + (vid.h - dh) * 0.5, dw, dh);
+        if self.gpu_video {
+            c.punch_hole(dst, vrad);
+            self.video_rect = Some((dst, vrad));
+        } else if let Some(img) = self.player.as_mut().and_then(|p| p.refresh_rgba_fallback(1920)) {
+            c.image(&img, dst, vrad);
         }
         let _ = self.hit(vid, Action::PlayPause);
 
@@ -1707,7 +1716,14 @@ impl UiState {
         x += 44.0;
         self.btn_tip(c, r(x, cy, 34.0, 34.0), "", Some(if muted || vol < 0.01 { icons::VOLUME_OFF } else { icons::VOLUME }), muted, false, Action::ToggleMute, Some("Mute / Unmute"));
         x += 42.0;
-        c.text(&format!("{} / {}", clock(pos), clock(dur)), r(x, cy, 120.0, 34.0), 12.5, false, Al::L, SUB);
+        c.text(&format!("{} / {}", clock(pos), clock(dur)), r(x, cy, 108.0, 34.0), 12.5, false, Al::L, SUB);
+        x += 112.0;
+        let badge_txt = format!("{vw}×{vh} · {:.0} fps · {hw}", vfps.round());
+        let badge_w = (c.measure(&badge_txt, 11.0, true) + 16.0).clamp(110.0, 220.0);
+        let badge = r(x, cy + 5.0, badge_w, 24.0);
+        c.fill(badge, 6.0, C(0x1a1a1a, 1.0));
+        c.ring(badge.grow(-0.5), 5.5, wa(0.10), 1.0);
+        c.text(&badge_txt, badge, 11.0, true, Al::C, SUB);
 
         // Right-side actions: Favorite, Copy, Discord, Reveal, Edit (E), Delete, Fullscreen (F)
         let mut rx = area.right() - 16.0;
@@ -1833,9 +1849,9 @@ impl UiState {
             self.page = Page::Library;
             return;
         };
-        let (path, dur, pos, playing, gain, parts_present, part_gains, part_names, frame) = (
-            pl.path.clone(), pl.duration, pl.pos, pl.playing, pl.gain,
-            pl.parts_present, pl.part_gains, pl.part_names.clone(), pl.frame.clone(),
+        let (path, vw, vh, vfps, hw, dur, pos, playing, gain, parts_present, part_gains, part_names) = (
+            pl.path.clone(), pl.w, pl.h, pl.fps, pl.hw_decoder.clone(), pl.duration, pl.pos, pl.playing, pl.gain,
+            pl.parts_present, pl.part_gains, pl.part_names.clone(),
         );
 
         let side_w = if self.settings.column { 240.0 } else { 0.0 };
@@ -1864,12 +1880,15 @@ impl UiState {
         let vid = r(ex, area.y + 16.0, ew, vid_h);
 
         c.fill(vid, 10.0, C(0x050505, 1.0));
-        if let Some(ref img) = frame {
-            let ar = img.w as f32 / img.h.max(1) as f32;
-            let (mut dw, mut dh) = (vid.w, vid.w / ar);
-            if dh > vid.h { dh = vid.h; dw = dh * ar; }
-            let dst = r(vid.x + (vid.w - dw) * 0.5, vid.y + (vid.h - dh) * 0.5, dw, dh);
-            c.image(img, dst, 8.0);
+        let ar = vw.max(1) as f32 / vh.max(1) as f32;
+        let (mut dw, mut dh) = (vid.w, vid.w / ar);
+        if dh > vid.h { dh = vid.h; dw = dh * ar; }
+        let dst = r(vid.x + (vid.w - dw) * 0.5, vid.y + (vid.h - dh) * 0.5, dw, dh);
+        if self.gpu_video {
+            c.punch_hole(dst, 8.0);
+            self.video_rect = Some((dst, 8.0));
+        } else if let Some(img) = self.player.as_mut().and_then(|p| p.refresh_rgba_fallback(1920)) {
+            c.image(&img, dst, 8.0);
         }
         let _ = self.hit(vid, Action::PlayPause);
 
@@ -1877,12 +1896,16 @@ impl UiState {
         let ty = vid.bottom() + 12.0;
         let mut x = ex;
         self.btn_tip(c, r(x, ty, 34.0, 32.0), "", Some(if self.settings.column { icons::LAYOUT_SIDEBAR_LEFT_COLLAPSE } else { icons::LAYOUT_SIDEBAR_LEFT_EXPAND }), false, false, Action::ToggleSidebar, Some("Toggle clip sidebar"));
-        x += 42.0;
+        x += 40.0;
         self.btn_tip(c, r(x, ty, 36.0, 32.0), "", Some(if playing { icons::PLAYER_PAUSE_FILLED } else { icons::PLAYER_PLAY_FILLED }), false, true, Action::PlayPause, Some("Play / Pause (Space)"));
-        x += 44.0;
+        x += 42.0;
+        self.btn_tip(c, r(x, ty, 34.0, 32.0), "-1f", None, false, false, Action::StepFrame(-1), Some("Previous frame (,)"));
+        x += 38.0;
+        self.btn_tip(c, r(x, ty, 34.0, 32.0), "+1f", None, false, false, Action::StepFrame(1), Some("Next frame (.)"));
+        x += 42.0;
         c.text(
-            &format!("{}  ({} – {}, {:.1}s)", clock(pos), clock(self.trim_a), clock(self.trim_b), (self.trim_b - self.trim_a).max(0.0)),
-            r(x, ty, 240.0, 32.0), 12.5, false, Al::L, SUB,
+            &format!("{}  ({} – {}, {:.1}s)  ·  {}×{} {:.0}fps {}", clock(pos), clock(self.trim_a), clock(self.trim_b), (self.trim_b - self.trim_a).max(0.0), vw, vh, vfps.round(), hw),
+            r(x, ty, (ew - 480.0 - (x - ex)).max(160.0), 32.0), 12.0, false, Al::L, SUB,
         );
 
         // Right-side editor actions: Audio Mixer, Copy for Discord, Save New, Overwrite (Ctrl+S)
@@ -1975,21 +1998,21 @@ impl UiState {
             Action::SeekBar => {
                 if let Some(ref mut pl) = self.player {
                     let t = frac * pl.duration;
-                    pl.seek(t);
+                    pl.scrub(t);
                 }
             }
             Action::DragTrimA => {
                 if let Some(ref mut pl) = self.player {
                     self.trim_a = (frac * pl.duration).clamp(0.0, (self.trim_b - 0.5).max(0.0));
                     pl.loop_a = self.trim_a;
-                    pl.seek(self.trim_a);
+                    pl.scrub(self.trim_a);
                 }
             }
             Action::DragTrimB => {
                 if let Some(ref mut pl) = self.player {
                     self.trim_b = (frac * pl.duration).clamp((self.trim_a + 0.5).min(pl.duration), pl.duration);
                     pl.loop_b = self.trim_b;
-                    pl.seek(self.trim_b);
+                    pl.scrub(self.trim_b);
                 }
             }
             Action::DragGain => {
@@ -2125,10 +2148,18 @@ impl UiState {
             }
             WKey::Named(NamedKey::Space) if matches!(self.page, Page::Viewer | Page::Editor) => self.execute(Action::PlayPause, canvas),
             WKey::Named(NamedKey::ArrowLeft) if matches!(self.page, Page::Viewer | Page::Editor) => {
-                self.execute(Action::StepSec(if self.page == Page::Editor { -1.0 } else { -5.0 }), canvas);
+                if self.player.as_ref().is_some_and(|p| !p.playing) {
+                    self.execute(Action::StepFrame(-1), canvas);
+                } else {
+                    self.execute(Action::StepSec(if self.page == Page::Editor { -1.0 } else { -5.0 }), canvas);
+                }
             }
             WKey::Named(NamedKey::ArrowRight) if matches!(self.page, Page::Viewer | Page::Editor) => {
-                self.execute(Action::StepSec(if self.page == Page::Editor { 1.0 } else { 5.0 }), canvas);
+                if self.player.as_ref().is_some_and(|p| !p.playing) {
+                    self.execute(Action::StepFrame(1), canvas);
+                } else {
+                    self.execute(Action::StepSec(if self.page == Page::Editor { 1.0 } else { 5.0 }), canvas);
+                }
             }
             WKey::Named(NamedKey::ArrowUp) => {
                 if self.page == Page::Viewer { self.execute(Action::PrevClip, canvas); }
@@ -2191,6 +2222,8 @@ impl UiState {
                         self.execute(Action::EditClip(p), canvas);
                     }
                 }
+                (false, ",") if matches!(self.page, Page::Viewer | Page::Editor) => self.execute(Action::StepFrame(-1), canvas),
+                (false, ".") if matches!(self.page, Page::Viewer | Page::Editor) => self.execute(Action::StepFrame(1), canvas),
                 (false, "f") if self.page == Page::Viewer => self.execute(Action::ToggleFullscreen, canvas),
                 _ => {}
             },
@@ -2227,12 +2260,77 @@ fn winit_key_to_vk(k: &WKey) -> Option<u32> {
     }
 }
 
-// ---------------------------------------------------------------- Winit Application Runner
+// ---------------------------------------------------------------- Winit Application Runner + GPU Presenter
+
+struct GlPresenter {
+    ptr: *mut media::OcGlOpaque,
+}
+
+impl GlPresenter {
+    fn create(win: &Window, w: u32, h: u32) -> Option<Self> {
+        use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+        let dh = win.display_handle().ok()?.as_raw();
+        let wh = win.window_handle().ok()?.as_raw();
+        let ptr = match (dh, wh) {
+            (RawDisplayHandle::Wayland(d), RawWindowHandle::Wayland(w_h)) => unsafe {
+                media::oc_gl_create_wayland(d.display.as_ptr(), w_h.surface.as_ptr(), w.max(1) as libc::c_int, h.max(1) as libc::c_int)
+            },
+            (RawDisplayHandle::Xlib(d), RawWindowHandle::Xlib(w_h)) => unsafe {
+                let Some(dpy) = d.display else { return None };
+                media::oc_gl_create_x11(dpy.as_ptr(), w_h.window, w.max(1) as libc::c_int, h.max(1) as libc::c_int)
+            },
+            _ => std::ptr::null_mut(),
+        };
+        if ptr.is_null() { None } else { Some(GlPresenter { ptr }) }
+    }
+
+    fn raw(&self) -> *mut media::OcGlOpaque {
+        self.ptr
+    }
+
+    fn resize(&self, w: u32, h: u32) {
+        unsafe { media::oc_gl_resize(self.ptr, w.max(1) as libc::c_int, h.max(1) as libc::c_int) };
+    }
+
+    fn upload_ui(&self, canvas: &Canvas) {
+        let data = canvas.pm.data();
+        unsafe { media::oc_gl_upload_ui(self.ptr, data.as_ptr(), canvas.pm.width(), canvas.pm.height()) };
+    }
+
+    fn clear_video(&self) {
+        unsafe { media::oc_gl_clear_video(self.ptr) };
+    }
+
+    fn present(&self, has_video: bool, dst: R, rad: f32, scale: f32) {
+        unsafe {
+            media::oc_gl_present(
+                self.ptr,
+                has_video as libc::c_int,
+                dst.x * scale,
+                dst.y * scale,
+                dst.w * scale,
+                dst.h * scale,
+                rad * scale,
+            );
+        }
+    }
+}
+
+impl Drop for GlPresenter {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { media::oc_gl_destroy(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
 
 struct UiApp {
     state: UiState,
-    window: Option<Arc<Window>>,
+    // Declare GPU/softbuffer surfaces BEFORE `window` so they always drop before the native window handle!
+    gl: Option<GlPresenter>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    window: Option<Arc<Window>>,
     surf_size: (u32, u32),
     canvas: Canvas,
     dirty: bool,
@@ -2264,8 +2362,6 @@ impl ApplicationHandler for UiApp {
             }
         }
         let win = Arc::new(event_loop.create_window(attrs).expect("create window"));
-        let ctx = softbuffer::Context::new(win.clone()).expect("softbuffer context");
-        let surf = softbuffer::Surface::new(&ctx, win.clone()).expect("softbuffer surface");
         let sz = win.inner_size();
         self.state.os_scale = win.scale_factor() as f32;
         if let Some(mon) = win.current_monitor() {
@@ -2279,8 +2375,21 @@ impl ApplicationHandler for UiApp {
         self.state.w = self.state.phys_w as f32 / sc;
         self.state.h = self.state.phys_h as f32 / sc;
         self.canvas.resize(self.state.phys_w, self.state.phys_h, sc);
+
+        // Prefer lightweight GPU EGL/GLES3 presenter for native-res 240Hz YUV video; fall back to softbuffer if unavailable
+        if let Some(gl) = GlPresenter::create(&win, self.state.phys_w, self.state.phys_h) {
+            crate::log::note("UI presenter: EGL/GLES3 hardware GPU video compositor");
+            self.gl = Some(gl);
+            self.state.gpu_video = true;
+            self.surface = None;
+        } else {
+            crate::log::note("UI presenter: softbuffer CPU fallback");
+            let ctx = softbuffer::Context::new(win.clone()).expect("softbuffer context");
+            let surf = softbuffer::Surface::new(&ctx, win.clone()).expect("softbuffer surface");
+            self.surface = Some(surf);
+            self.state.gpu_video = false;
+        }
         self.window = Some(win);
-        self.surface = Some(surf);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -2308,6 +2417,9 @@ impl ApplicationHandler for UiApp {
                     self.state.h = self.state.phys_h as f32 / sc;
                     self.state.mo.snap = true;
                     self.canvas.resize(self.state.phys_w, self.state.phys_h, sc);
+                    if let Some(ref gl) = self.gl {
+                        gl.resize(self.state.phys_w, self.state.phys_h);
+                    }
                     w.request_redraw();
                 }
             }
@@ -2429,6 +2541,12 @@ impl ApplicationHandler for UiApp {
                         if let Some(d) = self.state.dragging.take() {
                             if matches!(d, Action::QualitySlider | Action::MicVolSlider | Action::KeyLengthSlider(_)) {
                                 self.state.save_settings();
+                            } else if matches!(d, Action::SeekBar | Action::DragTrimA | Action::DragTrimB) {
+                                // Land on exact frame when finishing a fast keyframe scrub
+                                if let Some(ref mut pl) = self.state.player {
+                                    let t = pl.pos;
+                                    pl.seek(t);
+                                }
                             }
                         } else if let Some((rect, act)) = self.state.pressed.take() {
                             // Forgiving 6px release margin so fast clicks never miss
@@ -2466,7 +2584,22 @@ impl ApplicationHandler for UiApp {
                         w.set_fullscreen(fs.then_some(Fullscreen::Borderless(None)));
                     }
                 }
-                if let (Some(ref mut surf), Some(ref win)) = (&mut self.surface, &self.window) {
+                if let Some(ref gl) = self.gl {
+                    if let Some(ref win) = self.window {
+                        let sz = win.inner_size();
+                        if sz.width > 0 && sz.height > 0 {
+                            gl.resize(sz.width, sz.height);
+                        }
+                    }
+                    gl.upload_ui(&self.canvas);
+                    if let (Some((dst, rad)), Some(ref pl)) = (self.state.video_rect, &self.state.player) {
+                        let has_vid = pl.upload_to_gl(gl.raw());
+                        gl.present(has_vid, dst, rad, self.state.scale);
+                    } else {
+                        gl.clear_video();
+                        gl.present(false, R::default(), 0.0, 1.0);
+                    }
+                } else if let (Some(ref mut surf), Some(ref win)) = (&mut self.surface, &self.window) {
                     let sz = win.inner_size();
                     if let (Some(nw), Some(nh)) = (NonZeroU32::new(sz.width), NonZeroU32::new(sz.height)) {
                         if self.surf_size != (sz.width, sz.height) {
@@ -2489,7 +2622,11 @@ impl ApplicationHandler for UiApp {
         if self.state.last_ipc.elapsed() >= Duration::from_millis(750) {
             self.state.poll_daemon();
         }
+        let mut video_playing = false;
+        let mut video_fps = 60.0f64;
         if let Some(ref mut pl) = self.state.player {
+            video_playing = pl.playing;
+            video_fps = pl.fps.max(1.0);
             if pl.tick() {
                 redraw = true;
             }
@@ -2497,11 +2634,17 @@ impl ApplicationHandler for UiApp {
         if self.state.mo.busy || self.state.dust.is_some() || self.state.snip.is_some() || self.state.scale_dirty {
             redraw = true;
         }
-        if redraw && self.last_redraw.elapsed() >= Duration::from_millis(4) {
+        let min_gap_us = if video_playing { 1_000 } else { 4_000 };
+        if redraw && self.last_redraw.elapsed() >= Duration::from_micros(min_gap_us) {
             if let Some(ref w) = self.window { w.request_redraw(); }
         }
-        let active = self.dirty || self.state.mo.busy || self.state.dragging.is_some() || self.state.player.as_ref().map_or(false, |p| p.playing);
-        let wait_ms = if active { 4 } else { 100 };
+        let wait_ms = if video_playing {
+            (1000.0 / (video_fps * 2.0)).clamp(1.0, 4.0) as u64
+        } else if self.dirty || self.state.mo.busy || self.state.dragging.is_some() {
+            4
+        } else {
+            100
+        };
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(wait_ms)));
     }
 }
@@ -2511,8 +2654,9 @@ pub fn run(updated: bool) {
     let still = !animations_enabled();
     let mut app = UiApp {
         state: UiState::new(updated, still),
-        window: None,
+        gl: None,
         surface: None,
+        window: None,
         surf_size: (0, 0),
         canvas: Canvas::new(WIN.0 as u32, WIN.1 as u32, 1.0),
         dirty: true,
@@ -2570,7 +2714,7 @@ pub fn shots(out_dir: &Path, clips_dir: &Path) {
         st.trim_a = dur * 0.15;
         st.trim_b = dur * 0.85;
         st.waveform = media::waveform(&first, 120);
-        st.strip = (0..STRIP).map(|i| media::thumb_at(&first, 180, (i as f64 + 0.5) * dur / STRIP as f64).0).collect();
+        st.strip = media::strip(&first, 180, STRIP);
         st.mixer_open = true;
         st.draw(&mut canvas);
         let _ = canvas.save_png(&out_dir.join("editor.png"));

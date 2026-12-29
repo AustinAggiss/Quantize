@@ -251,6 +251,42 @@ pub fn mdhd_hdlr(m: &mut Vec<u8>, timescale: u32, duration: u32, kind: &[u8; 4],
     });
 }
 
+/// Write standard ISO BMFF / QuickTime track title metadata inside `trak -> udta`:
+/// - `name`: QuickTime / VLC / Premiere track name (`TAG:name`)
+/// - `meta -> hdlr("mdir") + ilst -> ©nam -> data`: standard track title (`TAG:title`)
+///   displayed by mpv, Haruna, Celluloid, VLC, FFmpeg/ffprobe, and MediaInfo.
+pub fn udta_name(m: &mut Vec<u8>, name: &str) {
+    if name.is_empty() {
+        return;
+    }
+    let tb = name.as_bytes();
+    bx(m, b"udta", |m| {
+        bx(m, b"name", |m| {
+            m.extend_from_slice(tb);
+        });
+        bx(m, b"meta", |m| {
+            u32b(m, 0); // FullBox version + flags
+            bx(m, b"hdlr", |m| {
+                u32b(m, 0);
+                u32b(m, 0);
+                m.extend_from_slice(b"mdir");
+                m.extend_from_slice(b"appl");
+                zeros(m, 8);
+                m.push(0);
+            });
+            bx(m, b"ilst", |m| {
+                bx(m, b"\xa9nam", |m| {
+                    bx(m, b"data", |m| {
+                        u32b(m, 1); // UTF-8 string
+                        u32b(m, 0); // default locale
+                        m.extend_from_slice(tb);
+                    });
+                });
+            });
+        });
+    });
+}
+
 /// The header of a sound track: AAC-LC, 48 kHz, stereo.
 pub fn mp4a(m: &mut Vec<u8>, bitrate: u32) {
     bx(m, b"mp4a", |m| {
@@ -426,6 +462,7 @@ fn build_moov(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo], data_start: 
                         });
                     });
                 });
+                udta_name(m, &a.name);
             });
         }
     });

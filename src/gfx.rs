@@ -418,6 +418,88 @@ impl Canvas {
         }
     }
 
+    /// Punch a transparent hole (`alpha = 0`) through the UI Canvas so the GPU-accelerated
+    /// native-resolution video quad shines cleanly underneath while popups/tooltips draw on top.
+    pub fn punch_hole(&mut self, b: R, rad: f32) {
+        let sb = self.sc(b);
+        if sb.w <= 0.0 || sb.h <= 0.0 {
+            return;
+        }
+        let pm_w = self.pm.width() as i32;
+        let pm_h = self.pm.height() as i32;
+        let rad = (rad * self.scale).min(sb.w * 0.5).min(sb.h * 0.5).max(0.0);
+        let x0 = sb.x;
+        let y0 = sb.y;
+        let x1 = sb.x + sb.w;
+        let y1 = sb.y + sb.h;
+        let ix0 = (x0.floor() as i32).clamp(0, pm_w);
+        let iy0 = (y0.floor() as i32).clamp(0, pm_h);
+        let ix1 = (x1.ceil() as i32).clamp(0, pm_w);
+        let iy1 = (y1.ceil() as i32).clamp(0, pm_h);
+        if ix0 >= ix1 || iy0 >= iy1 {
+            return;
+        }
+        let mid_y0 = (y0 + rad).ceil() as i32;
+        let mid_y1 = (y1 - rad).floor() as i32;
+        let inner_x0 = x0.ceil() as i32;
+        let inner_x1 = x1.floor() as i32;
+        let mid_x0 = (x0 + rad).ceil() as i32;
+        let mid_x1 = (x1 - rad).floor() as i32;
+        let data = self.pm.data_mut();
+        let stride = pm_w as usize * 4;
+
+        for y in iy0..iy1 {
+            let row = &mut data[y as usize * stride..(y as usize + 1) * stride];
+            if y >= mid_y0 && y < mid_y1 {
+                let sx0 = inner_x0.clamp(ix0, ix1);
+                let sx1 = inner_x1.clamp(sx0, ix1);
+                row[sx0 as usize * 4..sx1 as usize * 4].fill(0);
+                for x in (ix0..sx0).chain(sx1..ix1) {
+                    let cov = (x as f32 + 1.0 - x0).clamp(0.0, 1.0) * (x1 - x as f32).clamp(0.0, 1.0);
+                    let keep = ((1.0 - cov) * 255.0 + 0.5) as u32;
+                    let idx = x as usize * 4;
+                    row[idx]     = ((row[idx] as u32 * keep + 127) / 255) as u8;
+                    row[idx + 1] = ((row[idx + 1] as u32 * keep + 127) / 255) as u8;
+                    row[idx + 2] = ((row[idx + 2] as u32 * keep + 127) / 255) as u8;
+                    row[idx + 3] = ((row[idx + 3] as u32 * keep + 127) / 255) as u8;
+                }
+            } else {
+                let py = y as f32 + 0.5;
+                let dy = (y0 + rad - py).max(0.0).max(py - (y1 - rad));
+                let dy2 = dy * dy;
+                let sx0 = mid_x0.clamp(ix0, ix1);
+                let sx1 = mid_x1.clamp(sx0, ix1);
+                if py >= y0 + 0.5 && py <= y1 - 0.5 {
+                    row[sx0 as usize * 4..sx1 as usize * 4].fill(0);
+                } else {
+                    for x in sx0..sx1 {
+                        let cov = (y as f32 + 1.0 - y0).clamp(0.0, 1.0).min((y1 - y as f32).clamp(0.0, 1.0));
+                        let keep = ((1.0 - cov) * 255.0 + 0.5) as u32;
+                        let idx = x as usize * 4;
+                        row[idx]     = ((row[idx] as u32 * keep + 127) / 255) as u8;
+                        row[idx + 1] = ((row[idx + 1] as u32 * keep + 127) / 255) as u8;
+                        row[idx + 2] = ((row[idx + 2] as u32 * keep + 127) / 255) as u8;
+                        row[idx + 3] = ((row[idx + 3] as u32 * keep + 127) / 255) as u8;
+                    }
+                }
+                for x in (ix0..sx0).chain(sx1..ix1) {
+                    let px = x as f32 + 0.5;
+                    let dx = (x0 + rad - px).max(0.0).max(px - (x1 - rad));
+                    let dist = if rad > 0.01 { (dx * dx + dy2).sqrt() - rad } else { dx.max(dy) };
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let keep = ((1.0 - cov) * 255.0 + 0.5) as u32;
+                        let idx = x as usize * 4;
+                        row[idx]     = ((row[idx] as u32 * keep + 127) / 255) as u8;
+                        row[idx + 1] = ((row[idx + 1] as u32 * keep + 127) / 255) as u8;
+                        row[idx + 2] = ((row[idx + 2] as u32 * keep + 127) / 255) as u8;
+                        row[idx + 3] = ((row[idx + 3] as u32 * keep + 127) / 255) as u8;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn fill_v(&mut self, b: R, rad: f32, top: C, bot: C) {
         let sb = self.sc(b);
         let Some(path) = rounded_rect_path(sb, rad * self.scale) else { return };

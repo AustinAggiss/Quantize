@@ -236,6 +236,7 @@ const LEAD: u32 = 17;
 const PARTS: u32 = 18;
 const GAME: u32 = 19;
 const SAFE: u32 = 20;
+const TRACK_NAME: u32 = 21;
 const KEY: u32 = 0x100;
 const SYNC: Duration = Duration::from_secs(2);
 
@@ -253,6 +254,7 @@ struct Writer {
     sound: Option<[u64; MAX_SOUND]>,
     sound_first: u64,
     parts: bool,
+    names_saved: bool,
     games: Vec<(Option<String>, u32)>,
     game: Option<String>,
     buf: Vec<u8>,
@@ -344,7 +346,7 @@ impl Writer {
         let filler = s.info.clone().map(|i| Filler::new(i, s.fps as u64 * 10));
         Ok(Writer {
             s, data, list, paths: (a, b), filler, batch: vec![], first: u64::MAX, next: 0, sound: None, sound_first: 0,
-            parts: false, games: vec![], game: None, buf: vec![], notes: vec![], synced: Instant::now(),
+            parts: false, names_saved: false, games: vec![], game: None, buf: vec![], notes: vec![], synced: Instant::now(),
         })
     }
 
@@ -405,6 +407,18 @@ impl Writer {
                     self.parts = true;
                     *at = [at[0]; MAX_SOUND];
                     entry(&mut self.notes, PARTS, (at[0] - self.sound_first) as u32, 0);
+                }
+                if !self.names_saved {
+                    self.names_saved = true;
+                    let names = sh.track_names.lock().unwrap().clone();
+                    let custom_flag = if sh.custom_mode.load(Ordering::Relaxed) { 0x10000u32 } else { 0 };
+                    for (idx, nm) in names.iter().take(MAX_SOUND).enumerate() {
+                        let bytes = nm.as_bytes();
+                        entry(&mut self.notes, TRACK_NAME, idx as u32 | custom_flag, bytes.len() as u32);
+                        self.notes.extend_from_slice(bytes);
+                        let pad = self.notes.len().next_multiple_of(4) - self.notes.len();
+                        zeros(&mut self.notes, pad);
+                    }
                 }
                 let lim = if self.parts { rings.len().min(MAX_SOUND) } else { 1 };
                 for (i, r) in rings.iter().take(lim).enumerate() {
@@ -539,6 +553,8 @@ struct Listed {
     lengths: Vec<(u32, u32)>,
     keys: Vec<u32>,
     sound: [Track; MAX_SOUND],
+    track_names: [Option<String>; MAX_SOUND],
+    custom_tracks: bool,
     lead: u32,
     parts: Option<u32>,
     game: Option<String>,
@@ -566,7 +582,7 @@ fn read_list(b: &[u8], limit: u64) -> Option<Listed> {
     }
     let mut f = Listed {
         fps: u32_at(8)?, size: (u32_at(12)?, u32_at(16)?), time, sets, video: Track::default(), lengths: vec![], keys: vec![],
-        sound: Default::default(), lead: 0, parts: None, game: None, end: head().len() as u64, read: at, unsure: vec![],
+        sound: Default::default(), track_names: Default::default(), custom_tracks: false, lead: 0, parts: None, game: None, end: head().len() as u64, read: at, unsure: vec![],
     };
     if !(1..=1000).contains(&f.fps) || f.sets[0].len() < 4 || f.sets[1].is_empty() {
         return None;
@@ -607,6 +623,20 @@ fn read_list(b: &[u8], limit: u64) -> Option<Listed> {
                 f.game = Some(String::from_utf8_lossy(text).into_owned()).filter(|t| !t.is_empty());
                 at += (size as usize).next_multiple_of(4);
             }
+            TRACK_NAME => {
+                let Some(text) = b.get(at..at + size as usize) else { break };
+                let idx = (number & 0xffff) as usize;
+                if number & 0x10000 != 0 {
+                    f.custom_tracks = true;
+                }
+                if idx < MAX_SOUND {
+                    let s = String::from_utf8_lossy(text).into_owned();
+                    if !s.is_empty() {
+                        f.track_names[idx] = Some(s);
+                    }
+                }
+                at += (size as usize).next_multiple_of(4);
+            }
             _ => break,
         }
         f.read = at;
@@ -624,22 +654,25 @@ impl Listed {
         if self.sound[0].sizes.is_empty() {
             return v;
         }
-        v.push((self.sound[0].clone(), "Quantize".into()));
+        let mix_name = self.track_names[0].clone().unwrap_or_else(|| "Full Mix".into());
+        v.push((self.sound[0].clone(), mix_name));
         if let Some(from) = self.parts {
             for (i, own) in self.sound[1..].iter().enumerate() {
                 if own.sizes.is_empty() {
                     continue;
                 }
-                let mut t = if i == 0 { self.sound[0].cut(from as usize) } else { Track::default() };
-                while i > 0 && (t.sizes.len() as u32) < from {
+                let mut t = if i == 0 && !self.custom_tracks { self.sound[0].cut(from as usize) } else { Track::default() };
+                while (i > 0 || self.custom_tracks) && (t.sizes.len() as u32) < from {
                     let n = (from - t.sizes.len() as u32).min(SILENT as u32);
                     t.runs.push(((head().len() - SILENT * SILENT_FRAME.len()) as u64, n));
                     t.sizes.resize(t.sizes.len() + n as usize, SILENT_FRAME.len() as u32);
                 }
                 t.sizes.extend(&own.sizes);
                 t.runs.extend(&own.runs);
-                if t.sound() {
-                    let lbl = audio::PARTS.get(i).map(|s| (*s).to_string()).unwrap_or_else(|| format!("Track {}", i + 1));
+                if self.custom_tracks || t.sound() {
+                    let lbl = self.track_names.get(i + 1).and_then(|o| o.clone()).unwrap_or_else(|| {
+                        audio::PARTS.get(i).map(|s| (*s).to_string()).unwrap_or_else(|| format!("Track {}", i + 1))
+                    });
                     v.push((t, lbl));
                 }
             }
@@ -745,6 +778,7 @@ impl Listed {
                             });
                         });
                     });
+                    mp4::udta_name(m, name);
                 });
             }
         });
