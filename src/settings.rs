@@ -272,6 +272,10 @@ pub struct Settings {
     pub audio_tracks: u32,
     /// Assigned device spec per custom track (`""` = Same as system, `"auto:voice"`, `"sink:<id>"`, `"mic:<id>"`).
     pub track_devices: [String; 6],
+    /// The tabs are icons in a sidebar. Off: they are in the top bar.
+    pub sidebar: bool,
+    /// The sidebar shows the names next to the icons. Off: only on hover.
+    pub sidebar_wide: bool,
     /// The file is there, but nobody could read it. These are the defaults, and they must not replace it.
     pub unread: bool,
 }
@@ -323,6 +327,8 @@ impl Default for Settings {
                 String::new(),
                 String::new(),
             ],
+            sidebar: true,
+            sidebar_wide: true,
             unread: false,
         }
     }
@@ -461,6 +467,8 @@ impl Settings {
                 ("track_3", _) => s.track_devices[3] = v.into(),
                 ("track_4", _) => s.track_devices[4] = v.into(),
                 ("track_5", _) => s.track_devices[5] = v.into(),
+                ("sidebar", _) => s.sidebar = flag,
+                ("sidebar_wide", _) => s.sidebar_wide = flag,
                 ("game", _) => s.games.extend(v.split_once('|').filter(|g| !g.0.is_empty() && !g.1.is_empty()).map(|g| (g.0.into(), g.1.into()))),
                 _ => {}
             }
@@ -492,7 +500,7 @@ impl Settings {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         let text = format!(
-            "clip_seconds={}\nfps={}\nheight={}\nquality={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ndesktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\nui_scale={}\naudio_tracks={}\n{}{}",
+            "clip_seconds={}\nfps={}\nheight={}\nquality={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ndesktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\nui_scale={}\nsidebar={}\nsidebar_wide={}\naudio_tracks={}\n{}{}",
             self.clip_seconds,
             self.fps,
             self.height,
@@ -527,6 +535,8 @@ impl Settings {
             self.discord as u32,
             self.restore_token,
             self.ui_scale,
+            self.sidebar as u32,
+            self.sidebar_wide as u32,
             self.audio_tracks,
             self.track_devices.iter().enumerate().map(|(i, t)| format!("track_{i}={t}\n")).collect::<String>(),
             self.games.iter().map(|g| format!("game={}|{}\n", g.0, g.1)).collect::<String>()
@@ -549,7 +559,7 @@ impl Settings {
         (a.name, a.date, a.folders, a.corner) = (new.name.clone(), new.date, new.folders, new.corner);
         (a.discord, a.discord_mb, a.screen, a.games) = (new.discord, new.discord_mb, new.screen.clone(), new.games.clone());
         a.restore_token = new.restore_token.clone();
-        a.ui_scale = new.ui_scale;
+        (a.ui_scale, a.sidebar, a.sidebar_wide) = (new.ui_scale, new.sidebar, new.sidebar_wide);
         // The buffer depends only on the longest clip.
         let same = a.longest() == new.longest();
         a.set_keys(new.keys());
@@ -639,7 +649,7 @@ mod tests {
             &|s| s.disk = !s.disk,
             &|s| s.clip_seconds = 600,
         ];
-        let no: [&dyn Fn(&mut Settings); 21] = [
+        let no: [&dyn Fn(&mut Settings); 23] = [
             &|s| s.discord_mb = 10,
             &|s| s.discord = !s.discord,
             &|s| s.hotkey_vk = 0x70,
@@ -658,6 +668,8 @@ mod tests {
             &|s| s.date = 2,
             &|s| s.folders = !s.folders,
             &|s| s.updates = !s.updates,
+            &|s| s.sidebar = !s.sidebar,
+            &|s| s.sidebar_wide = !s.sidebar_wide,
             &|s| s.log = !s.log,
             &|s| s.told = "9.9.9".into(),
             &|s| s.games.push(("x.exe".into(), "X".into())),
@@ -782,6 +794,7 @@ mod tests {
         s.track_devices[1] = "sink:streamdeck_voip".into();
         s.track_devices[2] = "sink:streamdeck_media".into();
         s.track_devices[3] = "mic:easyeffects_source".into();
+        (s.sidebar, s.sidebar_wide) = (false, false);
 
         // Changing audio_tracks or track_devices triggers recorder restart
         let base = Settings::default();
@@ -794,6 +807,7 @@ mod tests {
         s.save_to(&p).unwrap();
         let loaded = Settings::load_from(&p);
         assert_eq!(loaded.audio_tracks, 4);
+        assert!(!loaded.sidebar && !loaded.sidebar_wide);
         assert_eq!(loaded.track_devices[0], "sink:streamdeck_games");
         assert_eq!(loaded.track_devices[1], "sink:streamdeck_voip");
         assert_eq!(loaded.track_devices[2], "sink:streamdeck_media");

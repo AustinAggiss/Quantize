@@ -23,7 +23,7 @@ chmod +x Quantize-0.3.0-x86_64.AppImage
   - `quantize --cover <game> <out>` — Discord game cover fetcher
   - `quantize --save` — trigger instant replay clip save on the running daemon
   - `quantize --test <sec> [flags]` — headless benchmark & verification CLI
-  - `quantize --shots <out> <clips>` — headless PNG renderer of all UI views
+  - `quantize --shots <out> <clips>` — headless PNG renderer of all UI views (`QUANTIZE_SHOTS=3440x1440@1.5` for another window size)
 - **Zero-copy GPU pipeline**:
   - **Capture**: `org.freedesktop.portal.ScreenCast` (persistent `restore_token`, embedded GPU cursor) + PipeWire `SPA_DATA_DmaBuf` (`MemFd` & X11 `XShm` fallback).
   - **NVIDIA**: PipeWire DMA-BUF → Vulkan Compute (`convert.comp`, BGRA/RGBA→BT.709 NV12 + 4-tap area downscale, supports >4096px) → CUDA external memory (`OPAQUE_FD`) → `h264_nvenc`.
@@ -31,6 +31,7 @@ chmod +x Quantize-0.3.0-x86_64.AppImage
   - **Fallback**: `libx264` ultrafast/zerolatency.
   - **Idle-frame efficiency**: Event-driven compositor frames + H.264 P-skip repeat-frame injection for near-zero idle GPU/CPU usage while preserving CFR.
 - **Multi-track PipeWire audio**: 48 kHz stereo 160 kbps AAC with timestamp-anchored sync, `SILENT_FRAME` elision, and automatic `Quantize` (full mix) + `Game` / `Voice` / `Microphone` track separation (voice chat gets its own track automatically while Sound device is set to **Same as system**).
+- **Interface**: sidebar that collapses to icons (`Ctrl+B`), or tabs in the top bar (**Settings → General → Navigation**). Settings are split into sections, and each preset has a field next to it for any other value.
 - **KDE Plasma 6 integration**: `org.kde.StatusNotifierItem` + `DBusMenu` tray, `org.freedesktop.portal.GlobalShortcuts` hotkeys, optional `evdev` Mouse 3/4/5 capture, KWin/Steam/Proton/Wine game detection + `user.quantize.game` xattr, FreeDesktop Trash + `Ctrl+Z` Undo, and XDG autostart (`~/.config/autostart/quantize.desktop`).
 - **Lossless Smart-Cut Editor & Copy for Discord**: Byte-for-byte H.264 stream copy with partial leading-GOP re-encode + multi-track AAC remix + faststart `moov`, plus GPU hardware transcode targeting 10 / 20 / 50 / 500 MB copied directly to clipboard.
 

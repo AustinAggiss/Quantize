@@ -14,6 +14,13 @@ use crate::motion::Motion;
 use crate::settings::{self, Settings, CORNERS, DATES, KEYS, PRESETS};
 use crate::{games, icons, screens, share, tidy, toast, update};
 
+mod nav;
+mod settings_page;
+mod widgets;
+
+use settings_page::{Section, SECTIONS};
+use widgets::{Edit, Field, Menu, OpenMenu, CTL};
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -31,9 +38,9 @@ use winit::window::{CursorIcon, Fullscreen, Icon, Window, WindowId};
 static LOGO_PNG: &[u8] = include_bytes!("../assets/logo-64.png");
 
 pub const LENGTHS: [(u32, &str); 6] = [(15, "15 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min"), (600, "10 min")];
-const RATES: [(u32, &str); 3] = [(30, "30"), (60, "60"), (120, "120")];
+const RATES: [(u32, &str); 4] = [(30, "30"), (60, "60"), (120, "120"), (144, "144")];
 const SORTS: [(u32, &str); 5] = [(0, "Newest"), (1, "Oldest"), (2, "Longest"), (3, "Largest"), (4, "Name")];
-const HEIGHTS: [(u32, &str); 4] = [(0, "Screen"), (1440, "1440p"), (1080, "1080p"), (720, "720p")];
+const HEIGHTS: [(u32, &str); 4] = [(0, "Native"), (1440, "1440p"), (1080, "1080p"), (720, "720p")];
 const UI_SCALES: [(u32, &str); 6] = [(0, "Auto"), (100, "100%"), (125, "125%"), (150, "150%"), (175, "175%"), (200, "200%")];
 const STRIP: usize = 12;
 
@@ -60,10 +67,10 @@ fn auto_scale_for(os_scale: f32, mon_w: u32, mon_h: u32) -> f32 {
 
 const WIN: (f32, f32) = (1280.0, 773.0);
 const MIN: (f32, f32) = (1120.0, 683.0);
-const BAR: f32 = 44.0;
 const GAP: f32 = 10.0;
-const TOP: f32 = BAR + GAP;
 const HOVER: u32 = 0x1f1f1f;
+const GREEN: C = C(0x40d87a, 1.0);
+const AMBER: C = C(0xf5b942, 1.0);
 
 pub fn clock(s: f64) -> String {
     let t = s.max(0.0).round() as u64;
@@ -131,20 +138,13 @@ enum Page {
 }
 
 #[derive(Clone, PartialEq, Debug)]
-enum AudioDropdown {
-    SoundDev,
-    MicDev,
-    Track(usize),
-}
-
-#[derive(Clone, PartialEq, Debug)]
 enum Action {
     Page(Page),
     SaveClip,
     ToggleRecord,
     TogglePause,
     ToggleFavFilter,
-    CycleSort,
+    SetSort(u32),
     GameFilter(Option<String>),
     ViewClip(PathBuf),
     EditClip(PathBuf),
@@ -178,39 +178,42 @@ enum Action {
     ResetPartGains,
     CutSaveNew,
     CutOverwrite,
+    /// Takes the click and does nothing: the empty parts of a dialog.
+    Nop,
+    OpenMenu(Menu),
+    CloseMenu,
+    EditField(Field),
     // Settings
+    Section(Section),
+    /// Tabs in the sidebar or in the top bar, and the names in the sidebar.
+    SetSidebar(bool, bool),
     SetUiScale(u32),
     StartDaemon,
     Preset(u32),
     SetFps(u32),
-    FpsSlider,
     SetHeight(u32),
     QualitySlider,
     KeyListen(usize),
     KeyRemove(usize),
     KeyAdd,
-    KeyLength(usize, u32),
     KeyLengthSlider(usize),
-    KeyLengthEdit(usize),
     RecordKeyListen,
     RecordKeyClear,
-    CycleScreen,
     SetScreen(String),
     ResetWaylandScreen,
     ScrollBarLib,
     ScrollBarSet,
     ToggleDesktopAudio,
-    CycleSoundDev,
+    SetSoundDev(String),
     ToggleMic,
-    CycleMicDev,
+    SetMicDev(String),
     SetAudioTracks(u32),
-    ToggleAudioDropdown(AudioDropdown, R),
-    SelectAudioDropdown(AudioDropdown, String),
-    CloseAudioDropdown,
+    /// What goes on a track: see `Settings::track_devices`.
+    SetTrackDev(usize, String),
     MicVolSlider,
     ToggleDisk,
     ToggleNameToken(usize),
-    CycleDate,
+    SetDate(u32),
     ToggleFolders,
     SetLimitGb(u32),
     SetDiscordMb(u32),
@@ -236,7 +239,10 @@ struct Hit {
     rect: R,
     action: Action,
     cursor: CursorIcon,
+    /// Text on hover. A part after a tab is the shortcut.
     tip: Option<&'static str>,
+    /// The text is to the right of the control, not below it.
+    side: bool,
 }
 
 enum WorkerMsg {
@@ -289,7 +295,9 @@ struct UiState {
     search: String,
     search_focus: bool,
     renaming: Option<(PathBuf, String)>,
-    editing_len: Option<(usize, String)>,
+    editing: Option<Edit>,
+    menu: Option<OpenMenu>,
+    section: Section,
 
     // Scroll offsets (smooth inertial target + current)
     lib_scroll: f32,
@@ -320,12 +328,13 @@ struct UiState {
     fullscreen: bool,
     dragging: Option<Action>,
     drag_bar: R,
+    /// The seek bar or the timeline on this page.
+    track: R,
 
     // Settings dynamic lists & capture
     screens: Vec<screens::Screen>,
     out_devs: Vec<(String, String)>,
     mic_devs: Vec<(String, String)>,
-    audio_dropdown: Option<(AudioDropdown, R)>,
     listening_key: Option<Option<usize>>, // Some(Some(i)) = clip key i, Some(None) = record key
     add_game_open: bool,
     running_apps: Vec<(String, String)>,
@@ -343,6 +352,8 @@ struct UiState {
     mouse: (f32, f32),
     mods: ModifiersState,
     hits: Vec<Hit>,
+    /// What scrolled out of this box takes no clicks.
+    hit_clip: Option<R>,
     last_hover_idx: Option<usize>,
     pressed: Option<(R, Action)>,
     cursor: CursorIcon,
@@ -407,7 +418,9 @@ impl UiState {
             search: String::new(),
             search_focus: false,
             renaming: None,
-            editing_len: None,
+            editing: None,
+            menu: None,
+            section: Section::General,
             lib_scroll: 0.0,
             lib_scroll_target: 0.0,
             lib_max_scroll: 0.0,
@@ -432,10 +445,10 @@ impl UiState {
             fullscreen: false,
             dragging: None,
             drag_bar: R::default(),
+            track: R::default(),
             screens: vec![],
             out_devs: vec![],
             mic_devs: vec![],
-            audio_dropdown: None,
             listening_key: None,
             add_game_open: false,
             running_apps: vec![],
@@ -449,6 +462,7 @@ impl UiState {
             mouse: (-1.0, -1.0),
             mods: ModifiersState::empty(),
             hits: vec![],
+            hit_clip: None,
             last_hover_idx: None,
             pressed: None,
             cursor: CursorIcon::Default,
@@ -470,6 +484,12 @@ impl UiState {
             self.settings.ui_scale as f32 / 100.0
         };
         (self.os_scale * user_mult).clamp(0.75, 3.0)
+    }
+
+    /// The size of the window in pixels, and how many of them are one unit of the layout.
+    fn resize(&mut self, w: u32, h: u32, scale: f32) {
+        (self.phys_w, self.phys_h, self.scale) = (w, h, scale);
+        (self.w, self.h) = (w as f32 / scale, h as f32 / scale);
     }
 
     fn refresh_devices_async(&self) {
@@ -717,7 +737,7 @@ impl UiState {
         };
         let dur = pl.duration.max(0.01);
         // Capture Snip animation snapshot of timeline
-        let tl = r(if self.settings.column { 260.0 } else { 20.0 }, self.h - 150.0, self.w - if self.settings.column { 290.0 } else { 50.0 }, 84.0);
+        let tl = self.track;
         let (px, sw, sh) = canvas.grab_piece(tl);
         if sw > 0 && sh > 0 {
             self.snip = Some(Snip { px, w: sw, h: sh, a: (a / dur) as f32, b: (b / dur) as f32, t: 0.0 });
@@ -798,8 +818,27 @@ impl UiState {
     fn execute(&mut self, act: Action, canvas: &Canvas) {
         match act {
             Action::Page(p) => {
+                self.menu = None;
+                self.listening_key = None;
+                // The editor needs a clip: the newest one, when none is open.
+                if p == Page::Editor && self.player.is_none() {
+                    match self.visible_clips().first() {
+                        Some(c) => self.open_clip(c.path.clone(), true),
+                        None => self.notify("Save a clip first, then you can edit it here", false),
+                    }
+                    return;
+                }
+                if p == Page::Editor {
+                    if let Some(path) = self.player.as_ref().map(|pl| pl.path.clone()) {
+                        self.load_strip(&path);
+                    }
+                }
                 if p == Page::Library {
                     self.player = None;
+                }
+                if p != self.page {
+                    self.set_scroll = 0.0;
+                    self.set_scroll_target = 0.0;
                 }
                 self.page = p;
                 if p == Page::Values {
@@ -807,6 +846,26 @@ impl UiState {
                 } else if p == Page::Settings {
                     self.refresh_devices_async();
                 }
+            }
+            Action::Nop => {}
+            Action::Section(s) => {
+                self.section = s;
+                self.set_scroll = 0.0;
+                self.set_scroll_target = 0.0;
+                self.listening_key = None;
+            }
+            Action::OpenMenu(menu) => {
+                if matches!(menu, Menu::Sound | Menu::Mic | Menu::Track(_)) {
+                    self.refresh_devices_async();
+                }
+                self.menu = Some(OpenMenu { menu, anchor: None, bounds: R::default(), scroll: 0.0, max_scroll: 0.0 });
+            }
+            Action::CloseMenu => self.menu = None,
+            Action::EditField(f) => self.edit_field(f),
+            Action::SetSidebar(on, wide) => {
+                (self.settings.sidebar, self.settings.sidebar_wide) = (on, wide);
+                self.mo.snap = true;
+                self.save_settings();
             }
             Action::StartDaemon => self.start_daemon_bg(),
             Action::SetUiScale(pct) => {
@@ -837,8 +896,8 @@ impl UiState {
                 }
             }
             Action::ToggleFavFilter => self.fav_only = !self.fav_only,
-            Action::CycleSort => {
-                self.settings.sort = (self.settings.sort + 1) % SORTS.len() as u32;
+            Action::SetSort(n) => {
+                self.settings.sort = n;
                 self.sort_clips();
                 self.save_settings();
             }
@@ -882,7 +941,7 @@ impl UiState {
             Action::ConfirmDelete => {
                 if let Some(paths) = self.confirm_delete.take() {
                     // Build Dust animation from panel area
-                    let area = r(GAP, TOP, self.w - 2.0 * GAP, self.h - TOP - GAP);
+                    let area = self.main_area();
                     let (px, pw, ph) = canvas.grab_piece(area);
                     if pw > 0 && ph > 0 {
                         let piece = Piece { px, w: pw, h: ph, x: area.x * self.scale, y: area.y * self.scale };
@@ -1033,71 +1092,16 @@ impl UiState {
                     self.save_settings();
                 }
             }
-            Action::KeyLength(i, sec) => {
-                let mut k = self.settings.keys();
-                if let Some(x) = k.get_mut(i) {
-                    x.seconds = sec.clamp(5, 600);
-                    self.settings.set_keys(k);
+            Action::ToggleDesktopAudio => { self.settings.desktop_audio = !self.settings.desktop_audio; self.save_settings(); }
+            Action::SetSoundDev(id) => { (self.settings.sound_device, self.settings.desktop_audio) = (id, true); self.save_settings(); }
+            Action::ToggleMic => { self.settings.mic = !self.settings.mic; self.save_settings(); }
+            Action::SetMicDev(id) => { (self.settings.mic_device, self.settings.mic) = (id, true); self.save_settings(); }
+            Action::SetAudioTracks(n) => { self.settings.audio_tracks = n.min(crate::audio::MAX_PARTS as u32); self.save_settings(); }
+            Action::SetTrackDev(i, spec) => {
+                if let Some(t) = self.settings.track_devices.get_mut(i) {
+                    *t = spec;
                     self.save_settings();
                 }
-            }
-            Action::CycleScreen => {
-                let mut opts = vec![String::new()];
-                opts.extend(self.screens.iter().map(|s| s.id.clone()));
-                let pos = opts.iter().position(|x| x == &self.settings.screen).unwrap_or(0);
-                self.settings.screen = opts[(pos + 1) % opts.len()].clone();
-                self.save_settings();
-            }
-            Action::ToggleDesktopAudio => { self.settings.desktop_audio = !self.settings.desktop_audio; self.save_settings(); }
-            Action::CycleSoundDev => {
-                let mut opts = vec![String::new()];
-                opts.extend(self.out_devs.iter().map(|d| d.0.clone()));
-                let pos = opts.iter().position(|x| x == &self.settings.sound_device).unwrap_or(0);
-                self.settings.sound_device = opts[(pos + 1) % opts.len()].clone();
-                self.save_settings();
-            }
-            Action::ToggleMic => { self.settings.mic = !self.settings.mic; self.save_settings(); }
-            Action::CycleMicDev => {
-                let mut opts = vec![String::new()];
-                opts.extend(self.mic_devs.iter().map(|d| d.0.clone()));
-                let pos = opts.iter().position(|x| x == &self.settings.mic_device).unwrap_or(0);
-                self.settings.mic_device = opts[(pos + 1) % opts.len()].clone();
-                self.save_settings();
-            }
-            Action::SetAudioTracks(n) => {
-                self.settings.audio_tracks = n.min(crate::audio::MAX_PARTS as u32);
-                self.audio_dropdown = None;
-                self.save_settings();
-            }
-            Action::ToggleAudioDropdown(which, anchor) => {
-                if self.audio_dropdown.as_ref().is_some_and(|(w, _)| w == &which) {
-                    self.audio_dropdown = None;
-                } else {
-                    self.refresh_devices_async();
-                    self.audio_dropdown = Some((which, anchor));
-                }
-            }
-            Action::SelectAudioDropdown(which, val) => {
-                match which {
-                    AudioDropdown::SoundDev => {
-                        self.settings.sound_device = val;
-                        self.settings.desktop_audio = true;
-                    }
-                    AudioDropdown::MicDev => {
-                        self.settings.mic_device = val;
-                        self.settings.mic = true;
-                    }
-                    AudioDropdown::Track(i) => {
-                        if i < self.settings.track_devices.len() {
-                            self.settings.track_devices[i] = val;
-                        }
-                    }
-                }
-                self.audio_dropdown = None;
-                self.save_settings();
-            }
-            Action::CloseAudioDropdown => {
-                self.audio_dropdown = None;
             }
             Action::ToggleDisk => { self.settings.disk = !self.settings.disk; self.save_settings(); }
             Action::ToggleNameToken(i) => {
@@ -1109,7 +1113,7 @@ impl UiState {
                     self.save_settings();
                 }
             }
-            Action::CycleDate => { self.settings.date = (self.settings.date + 1) % DATES.len() as u32; self.save_settings(); }
+            Action::SetDate(d) => { self.settings.date = d; self.save_settings(); }
             Action::ToggleFolders => { self.settings.folders = !self.settings.folders; self.save_settings(); }
             Action::SetLimitGb(gb) => { self.settings.limit_gb = gb; self.save_settings(); }
             Action::SetDiscordMb(mb) => { self.settings.discord_mb = mb; self.save_settings(); }
@@ -1179,11 +1183,6 @@ impl UiState {
                 let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
                 self.renaming = Some((p, stem));
             }
-            Action::KeyLengthEdit(i) => {
-                if let Some(k) = self.settings.keys().get(i) {
-                    self.editing_len = Some((i, fmt_len(k.seconds)));
-                }
-            }
             Action::SetScreen(id) => {
                 self.settings.screen = id;
                 self.save_settings();
@@ -1201,7 +1200,6 @@ impl UiState {
             | Action::PartGainSlider(_)
             | Action::QualitySlider
             | Action::MicVolSlider
-            | Action::FpsSlider
             | Action::KeyLengthSlider(_)
             | Action::ScrollBarLib
             | Action::ScrollBarSet => {}
@@ -1217,18 +1215,33 @@ impl UiState {
             | Action::DragTrimB
             | Action::QualitySlider
             | Action::MicVolSlider
-            | Action::FpsSlider
             | Action::KeyLengthSlider(_) => CursorIcon::EwResize,
             Action::DragGain | Action::ScrollBarLib | Action::ScrollBarSet => CursorIcon::NsResize,
-            Action::SearchBox | Action::KeyLengthEdit(_) => CursorIcon::Text,
+            Action::SearchBox => CursorIcon::Text,
             _ => CursorIcon::Pointer,
         };
         self.hit_ex(rect, action, cursor, None)
     }
 
     fn hit_ex(&mut self, rect: R, action: Action, cursor: CursorIcon, tip: Option<&'static str>) -> bool {
+        let rect = match self.hit_clip {
+            Some(cl) => {
+                let y = rect.y.max(cl.y);
+                r(rect.x, y, rect.w, (rect.bottom().min(cl.bottom()) - y).max(0.0))
+            }
+            None => rect,
+        };
         let hov = rect.has(self.mouse.0, self.mouse.1);
-        self.hits.push(Hit { rect, action, cursor, tip });
+        self.hits.push(Hit { rect, action, cursor, tip, side: false });
+        hov
+    }
+
+    /// With the text to the right, for controls in a column.
+    fn hit_side(&mut self, rect: R, action: Action, tip: &'static str) -> bool {
+        let hov = self.hit_ex(rect, action, CursorIcon::Pointer, Some(tip));
+        if let Some(h) = self.hits.last_mut() {
+            h.side = true;
+        }
         hov
     }
 
@@ -1251,13 +1264,7 @@ impl UiState {
             if h > 0.05 && !down {
                 c.ring(db.grow(0.5), 8.5, wa(0.28 * h), 1.0);
             }
-            let tc = INK;
-            if let Some(ic) = icon {
-                c.icon(ic, r(db.x + 8.0, db.y, 18.0, db.h), 15.0, tc);
-                c.text(label, r(db.x + 28.0, db.y, db.w - 34.0, db.h), 13.0, true, Al::L, tc);
-            } else {
-                c.text(label, db, 13.0, true, Al::C, tc);
-            }
+            self.label_in(c, db, label, icon, 12.5, true, INK);
         } else {
             let bg = if down {
                 C(0x2d2d2d, 1.0)
@@ -1276,16 +1283,7 @@ impl UiState {
             };
             c.ring(db.grow(-0.5), 7.5, border, 1.0);
             let tc = if active || h > 0.5 { WHITE } else { TEXT };
-            if let Some(ic) = icon {
-                if label.is_empty() {
-                    c.icon(ic, db, 16.0, tc);
-                } else {
-                    c.icon(ic, r(db.x + 8.0, db.y, 18.0, db.h), 15.0, tc);
-                    c.text(label, r(db.x + 28.0, db.y, db.w - 34.0, db.h), 12.5, active, Al::L, tc);
-                }
-            } else {
-                c.text(label, db, 12.5, active, Al::C, tc);
-            }
+            self.label_in(c, db, label, icon, 12.5, active, tc);
         }
     }
 
@@ -1350,15 +1348,23 @@ impl UiState {
         self.hits.clear();
         c.clear(FRAME);
 
-        if !self.fullscreen {
-            self.draw_titlebar(c);
+        // An open list or dialog covers what is below it: nothing there reacts to the mouse.
+        let mouse = self.mouse;
+        if self.confirm_delete.is_some() || self.menu.as_ref().is_some_and(|m| m.bounds.has(mouse.0, mouse.1)) {
+            self.mouse = (-1.0, -1.0);
+        }
+        if let Some(m) = self.menu.as_mut() {
+            m.anchor = None;
         }
 
-        let main = if self.fullscreen {
-            r(0.0, 0.0, self.w, self.h)
-        } else {
-            r(GAP, TOP, self.w - 2.0 * GAP, self.h - TOP - GAP)
-        };
+        if !self.fullscreen {
+            if self.settings.sidebar {
+                self.draw_rail(c);
+            }
+            self.draw_topbar(c);
+        }
+
+        let main = self.main_area();
         c.fill(main, if self.fullscreen { 0.0 } else { 12.0 }, PANEL);
         if !self.fullscreen {
             c.edge(main, 12.0, wa(0.10), wa(0.04));
@@ -1371,6 +1377,9 @@ impl UiState {
             Page::Settings => self.draw_settings(c, main),
             Page::Values => self.draw_values(c, main),
         }
+
+        self.mouse = mouse;
+        self.draw_menu(c);
 
         // Dust delete / undo animation overlay
         if let Some((ref mut dust, back)) = self.dust {
@@ -1407,7 +1416,7 @@ impl UiState {
         if let Some((ref msg, t, bad)) = self.banner.clone() {
             if t.elapsed() < Duration::from_secs(4) {
                 let tw = (c.measure(msg, 12.5, false) + 32.0).clamp(160.0, 460.0);
-                let bx = r((self.w - tw) * 0.5, self.h - 52.0, tw, 34.0);
+                let bx = r(main.x + (main.w - tw) * 0.5, self.h - 60.0, tw, 34.0);
                 c.shadow(bx, 10.0, 12.0, 0.55);
                 c.fill(bx, 10.0, if bad { C(0x321413, 0.98) } else { C(0x1b1b1b, 0.98) });
                 c.ring(bx.grow(-0.5), 9.5, if bad { C(RED.0, 0.6) } else { wa(0.20) }, 1.0);
@@ -1417,18 +1426,11 @@ impl UiState {
             }
         }
 
-        // Open audio device dropdown menu (rendered unclipped above all page content)
-        if self.page == Page::Settings {
-            if let Some((which, anchor)) = self.audio_dropdown.clone() {
-                self.draw_audio_dropdown(c, which, anchor);
-            }
-        } else {
-            self.audio_dropdown = None;
-        }
-
         // Delete confirmation dialog
         if let Some(ref paths) = self.confirm_delete.clone() {
-            c.fill(r(0.0, 0.0, self.w, self.h), 0.0, C(0x000000, 0.55));
+            let all = r(0.0, 0.0, self.w, self.h);
+            c.fill(all, 0.0, C(0x000000, 0.55));
+            let _ = self.hit_ex(all, Action::CancelDelete, CursorIcon::Default, None);
             let dlg = r((self.w - 360.0) * 0.5, (self.h - 160.0) * 0.5, 360.0, 160.0);
             c.shadow(dlg, 14.0, 20.0, 0.7);
             c.fill(dlg, 14.0, C(0x161616, 1.0));
@@ -1438,10 +1440,12 @@ impl UiState {
             } else {
                 format!("Move {} clips to Trash?", paths.len())
             };
-            c.text(&title, r(dlg.x + 20.0, dlg.y + 22.0, dlg.w - 40.0, 24.0), 15.0, true, Al::L, TEXT);
-            c.text("Press Ctrl+Z afterwards to restore.", r(dlg.x + 20.0, dlg.y + 52.0, dlg.w - 40.0, 20.0), 12.5, false, Al::L, SUB);
-            self.btn(c, r(dlg.right() - 210.0, dlg.bottom() - 52.0, 90.0, 34.0), "Cancel", None, false, false, Action::CancelDelete);
-            self.btn(c, r(dlg.right() - 110.0, dlg.bottom() - 52.0, 90.0, 34.0), "Delete", Some(icons::TRASH), false, true, Action::ConfirmDelete);
+            let _ = self.hit_ex(dlg, Action::Nop, CursorIcon::Default, None);
+            c.text(&title, r(dlg.x + 20.0, dlg.y + 20.0, dlg.w - 40.0, 24.0), 15.0, true, Al::L, TEXT);
+            c.text("Press Ctrl+Z afterwards to restore.", r(dlg.x + 20.0, dlg.y + 50.0, dlg.w - 40.0, 20.0), 12.5, false, Al::L, SUB);
+            let by = dlg.bottom() - 20.0 - CTL;
+            self.btn(c, r(dlg.right() - 216.0, by, 94.0, CTL), "Cancel", None, false, false, Action::CancelDelete);
+            self.btn(c, r(dlg.right() - 114.0, by, 94.0, CTL), "Delete", Some(icons::TRASH), false, true, Action::ConfirmDelete);
         }
 
         // Update active hover cursor + render floating tooltip for hovered controls
@@ -1450,19 +1454,24 @@ impl UiState {
             self.cursor = hit.cursor;
             if self.dragging.is_none() && self.confirm_delete.is_none() {
                 if let Some(tip) = hit.tip {
-                    let tw = (c.measure(tip, 11.5, false) + 18.0).min(320.0);
-                    let th = 24.0;
-                    let tx = (hit.rect.x + (hit.rect.w - tw) * 0.5).clamp(10.0, (self.w - tw - 10.0).max(10.0));
-                    let ty = if hit.rect.bottom() + th + 10.0 < self.h {
-                        hit.rect.bottom() + 6.0
+                    let (text, keys) = tip.split_once('\t').unwrap_or((tip, ""));
+                    let (size, th) = if hit.side { (13.0, 34.0) } else { (11.5, 26.0) };
+                    let nw = c.measure(text, size, hit.side).ceil() + 1.0;
+                    let kw = if keys.is_empty() { 0.0 } else { c.measure(keys, size - 1.0, false).ceil() + 11.0 };
+                    let tw = (nw + kw + if hit.side { 24.0 } else { 18.0 }).min(self.w - 20.0);
+                    let tr = if hit.side {
+                        r(hit.rect.right() + 6.0, hit.rect.y + (hit.rect.h - th) * 0.5, tw, th)
                     } else {
-                        (hit.rect.y - th - 6.0).max(6.0)
+                        let tx = (hit.rect.x + (hit.rect.w - tw) * 0.5).clamp(10.0, (self.w - tw - 10.0).max(10.0));
+                        let below = hit.rect.bottom() + th + 10.0 < self.h;
+                        r(tx, if below { hit.rect.bottom() + 6.0 } else { (hit.rect.y - th - 6.0).max(6.0) }, tw, th)
                     };
-                    let tr = r(tx, ty, tw, th);
-                    c.shadow(tr, 6.0, 8.0, 0.55);
-                    c.fill(tr, 6.0, C(0x1f1f1f, 0.98));
-                    c.ring(tr.grow(-0.5), 5.5, wa(0.22), 1.0);
-                    c.text(tip, tr, 11.5, false, Al::C, TEXT);
+                    c.shadow(tr, 8.0, 10.0, 0.6);
+                    c.fill(tr, 7.0, C(0x222222, 1.0));
+                    c.ring(tr.grow(-0.5), 6.5, wa(0.20), 1.0);
+                    let x = tr.x + (tr.w - nw - kw) * 0.5;
+                    c.text(text, r(x, tr.y, nw, th), size, hit.side, Al::L, TEXT);
+                    c.text(keys, r(x + nw + 10.0, tr.y, kw, th), size - 1.0, false, Al::L, SUB);
                 }
             }
         } else {
@@ -1470,66 +1479,16 @@ impl UiState {
         }
     }
 
-    fn draw_titlebar(&mut self, c: &mut Canvas) {
-        // Quantize clapperboard logo + brand title
-        if let Some(ref logo) = self.logo {
-            c.image(logo, r(14.0, 9.0, 26.0, 26.0), 4.0);
-        } else {
-            c.circle(26.0, 22.0, 6.5, if self.daemon_state == 2 { WHITE } else { DIM });
+    /// The slim bar at the right edge. `view` is the height that shows, `max` how far it goes.
+    fn scrollbar(&mut self, c: &mut Canvas, track: R, view: f32, at: f32, max: f32, act: Action) {
+        if max <= 1.0 {
+            return;
         }
-        c.text("Quantize", r(46.0, 10.0, 102.0, 26.0), 15.5, true, Al::L, TEXT);
-
-        // Navigation tabs (Library, Editor, Settings)
-        let nav_x = 148.0;
-        self.btn_tip(c, r(nav_x, 8.0, 94.0, 30.0), "Library", Some(icons::MOVIE), matches!(self.page, Page::Library | Page::Viewer), false, Action::Page(Page::Library), Some("Clip library (Ctrl+1)"));
-        if self.player.is_some() {
-            self.btn_tip(c, r(nav_x + 102.0, 8.0, 86.0, 30.0), "Editor", Some(icons::SCISSORS), self.page == Page::Editor, false, Action::Page(Page::Editor), Some("Clip editor (Ctrl+2)"));
-        }
-        let set_x = if self.player.is_some() { nav_x + 196.0 } else { nav_x + 102.0 };
-        self.btn_tip(c, r(set_x, 8.0, 98.0, 30.0), "Settings", Some(icons::SETTINGS), matches!(self.page, Page::Settings | Page::Values), false, Action::Page(Page::Settings), Some("Settings & UI scale (Ctrl+3)"));
-
-        // Animated morphing status Pill on the right (clickable to start daemon when off)
-        let filming = self.film_ms > 0;
-        let on = self.daemon_state == 2;
-        let paused = self.daemon_state == PAUSED;
-        let off = self.daemon_state == 0;
-        let pill_txt = if filming {
-            format!("REC {}", clock((self.film_ms / 1000) as f64))
-        } else if on {
-            format!("Replay · {}s", self.filled_ms / 1000)
-        } else if paused {
-            "Paused".into()
-        } else if self.daemon_state == 3 {
-            "No picture".into()
-        } else {
-            "Replay off · Start".into()
-        };
-        let pw_target = (c.measure(&pill_txt, 12.5, true) + 42.0).max(108.0);
-        let pw = self.mo.px("pill_w", pw_target, 22.0);
-        let px = self.w - pw - 224.0;
-        let pill = r(px, 8.0, pw, 30.0);
-        let pill_hov = if off {
-            self.hit_ex(pill, Action::StartDaemon, CursorIcon::Pointer, Some("Click to start background replay daemon"))
-        } else {
-            self.hit_ex(pill, Action::Page(Page::Values), CursorIcon::Pointer, Some("View live encoder & capture telemetry"))
-        };
-        let pill_bg = if filming {
-            C(0x3a1413, 1.0)
-        } else if pill_hov {
-            C(0x222222, 1.0)
-        } else {
-            C(0x161616, 1.0)
-        };
-        c.fill(pill, 15.0, pill_bg);
-        c.ring(pill.grow(-0.5), 14.5, if filming { C(RED.0, 0.55) } else if pill_hov { wa(0.28) } else { wa(0.14) }, 1.0);
-        c.circle(pill.x + 14.0, pill.y + 15.0, 4.0, if filming { RED } else if on { C(0x40d87a, 1.0) } else if paused { C(0xf5b942, 1.0) } else { DIM });
-        c.text(&pill_txt, r(pill.x + 24.0, pill.y, pill.w - 30.0, pill.h), 12.5, true, Al::L, if filming { RED } else { TEXT });
-
-        // Quick action buttons: Save Clip, Record, Pause
-        let rx = self.w - 214.0;
-        self.btn_tip(c, r(rx, 8.0, 98.0, 30.0), "Save clip", Some(icons::MOVIE), false, on, Action::SaveClip, Some("Save instant replay clip"));
-        self.btn_tip(c, r(rx + 104.0, 8.0, 46.0, 30.0), "", Some(if filming { icons::PLAYER_STOP } else { icons::PLAYER_RECORD }), filming, false, Action::ToggleRecord, Some(if filming { "Stop continuous recording" } else { "Start continuous recording" }));
-        self.btn_tip(c, r(rx + 156.0, 8.0, 46.0, 30.0), "", Some(if paused { icons::PLAYER_PLAY } else { icons::PLAYER_PAUSE }), paused, false, Action::TogglePause, Some(if paused { "Resume replay buffer" } else { "Pause replay buffer" }));
+        let th = (track.h * (view / (view + max)).clamp(0.12, 1.0)).max(32.0).min(track.h);
+        let ty = track.y + at / max * (track.h - th);
+        let hov = self.hit_ex(r(track.x - 6.0, track.y, 16.0, track.h), act.clone(), CursorIcon::NsResize, None) || self.dragging == Some(act);
+        let w = if hov { 6.0 } else { 4.0 };
+        c.fill(r(track.right() - w, ty, w, th), w * 0.5, wa(if hov { 0.45 } else { 0.20 }));
     }
 
     fn draw_library(&mut self, c: &mut Canvas, area: R) {
@@ -1548,18 +1507,22 @@ impl UiState {
         c.text(stxt, r(sb.x + 30.0, sb.y, sb.w - 38.0, sb.h), 12.5, false, Al::L, if self.search.is_empty() { DIM } else { TEXT });
 
         // Favorites toggle + Sort dropdown + Multi-select controls
-        self.btn(c, r(sb.right() + 10.0, top_y, 100.0, 32.0), "Favorites", Some(icons::STAR), self.fav_only, false, Action::ToggleFavFilter);
+        let fw = self.btn_w(c, "Favorites", true);
+        self.btn(c, r(sb.right() + 8.0, top_y, fw, CTL), "Favorites", Some(icons::STAR), self.fav_only, false, Action::ToggleFavFilter);
         let sort_name = SORTS.get(self.settings.sort as usize).map_or("Newest", |s| s.1);
-        self.btn(c, r(sb.right() + 118.0, top_y, 114.0, 32.0), sort_name, Some(icons::CHEVRON_DOWN), false, false, Action::CycleSort);
+        self.select(c, r(sb.right() + 16.0 + fw, top_y, 116.0, CTL), Menu::Sort, None, sort_name, Some("Sort the clips"));
 
         if !self.selected.is_empty() {
             let sel_paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
-            let sx = area.right() - pad - 270.0;
-            self.btn(c, r(sx, top_y, 82.0, 32.0), "All", None, false, false, Action::SelectAll);
-            self.btn(c, r(sx + 88.0, top_y, 82.0, 32.0), "None", None, false, false, Action::SelectNone);
-            self.btn(c, r(sx + 176.0, top_y, 94.0, 32.0), &format!("Delete ({})", sel_paths.len()), Some(icons::TRASH), false, true, Action::DeleteClips(sel_paths));
+            let del = format!("Delete ({})", sel_paths.len());
+            let dw = self.btn_w(c, &del, true);
+            let sx = area.right() - pad - dw;
+            self.btn(c, r(sx, top_y, dw, CTL), &del, Some(icons::TRASH), false, true, Action::DeleteClips(sel_paths));
+            self.btn(c, r(sx - 72.0, top_y, 64.0, CTL), "None", None, false, false, Action::SelectNone);
+            self.btn(c, r(sx - 144.0, top_y, 64.0, CTL), "All", None, false, false, Action::SelectAll);
         } else if self.undo.is_some() {
-            self.btn(c, r(area.right() - pad - 110.0, top_y, 110.0, 32.0), "Undo (Ctrl+Z)", Some(icons::ARROW_BACK_UP), false, false, Action::UndoDelete);
+            let uw = self.btn_w(c, "Undo (Ctrl+Z)", true);
+            self.btn(c, r(area.right() - pad - uw, top_y, uw, CTL), "Undo (Ctrl+Z)", Some(icons::ARROW_BACK_UP), false, false, Action::UndoDelete);
         }
 
         // Game filter pills (cached on rescan)
@@ -1586,6 +1549,7 @@ impl UiState {
         }
 
         c.set_clip(Some(grid));
+        self.hit_clip = Some(grid);
         let cols = ((grid.w / 280.0).floor() as usize).max(2);
         let gap = 14.0;
         let cw = (grid.w - gap * (cols as f32 - 1.0)) / cols as f32;
@@ -1690,18 +1654,9 @@ impl UiState {
         for p in want_thumbs {
             self.request_thumb(&p);
         }
+        self.hit_clip = None;
         c.set_clip(None);
-
-        // Slim interactive scrollbar on the right edge of Library
-        if max_scroll > 1.0 {
-            let track = r(area.right() - 10.0, grid.y + 4.0, 6.0, grid.h - 8.0);
-            let view_frac = (grid.h / (grid.h + max_scroll)).clamp(0.12, 1.0);
-            let thumb_h = (track.h * view_frac).max(32.0);
-            let thumb_y = track.y + (self.lib_scroll / max_scroll) * (track.h - thumb_h);
-            let hov = self.hit_ex(r(track.x - 6.0, track.y, 16.0, track.h), Action::ScrollBarLib, CursorIcon::NsResize, None)
-                || self.dragging == Some(Action::ScrollBarLib);
-            c.fill(r(track.x, thumb_y, if hov { 6.0 } else { 4.0 }, thumb_h), 3.0, if hov { wa(0.45) } else { wa(0.20) });
-        }
+        self.scrollbar(c, r(area.right() - 10.0, grid.y, 6.0, grid.h), grid.h, self.lib_scroll, max_scroll, Action::ScrollBarLib);
     }
 
     fn draw_viewer(&mut self, c: &mut Canvas, area: R) {
@@ -1714,7 +1669,8 @@ impl UiState {
             pl.parts_present, pl.part_gains, pl.part_names.clone(), pl.frame.clone(),
         );
         let pad = if self.fullscreen { 0.0 } else { 16.0 };
-        let vid_h = area.h - if self.fullscreen { 64.0 } else { 104.0 };
+        // Below the picture: 12 + the bar 14 + 8 + the buttons 34 + 16.
+        let vid_h = area.h - 84.0 - pad;
         let vid = r(area.x + pad, area.y + pad, area.w - 2.0 * pad, vid_h.max(120.0));
 
         c.fill(vid, if self.fullscreen { 0.0 } else { 10.0 }, C(0x050505, 1.0));
@@ -1730,8 +1686,8 @@ impl UiState {
 
         // Seek bar
         let bar_y = vid.bottom() + 12.0;
-        let bar = r(area.x + 20.0, bar_y, area.w - 40.0, 14.0);
-        self.drag_bar = bar;
+        let bar = r(area.x + 16.0, bar_y, area.w - 32.0, 14.0);
+        self.track = bar;
         let _ = self.hit(bar, Action::SeekBar);
         c.fill(r(bar.x, bar.y + 5.0, bar.w, 4.0), 2.0, C(0x2a2a2a, 1.0));
         let frac = (pos / dur.max(0.01)) as f32;
@@ -1740,7 +1696,7 @@ impl UiState {
 
         // Controls row
         let cy = bar_y + 22.0;
-        let mut x = area.x + 20.0;
+        let mut x = area.x + 16.0;
         self.btn_tip(c, r(x, cy, 36.0, 34.0), "", Some(icons::ARROW_LEFT), false, false, Action::Page(Page::Library), Some("Back to Library (Esc)"));
         x += 44.0;
         self.btn_tip(c, r(x, cy, 38.0, 34.0), "", Some(if playing { icons::PLAYER_PAUSE_FILLED } else { icons::PLAYER_PLAY_FILLED }), false, true, Action::PlayPause, Some("Play / Pause (Space)"));
@@ -1754,17 +1710,17 @@ impl UiState {
         c.text(&format!("{} / {}", clock(pos), clock(dur)), r(x, cy, 120.0, 34.0), 12.5, false, Al::L, SUB);
 
         // Right-side actions: Favorite, Copy, Discord, Reveal, Edit (E), Delete, Fullscreen (F)
-        let mut rx = area.right() - 20.0;
+        let mut rx = area.right() - 16.0;
         rx -= 36.0;
         self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(if self.fullscreen { icons::MINIMIZE } else { icons::MAXIMIZE }), self.fullscreen, false, Action::ToggleFullscreen, Some("Toggle fullscreen (F)"));
-        rx -= 92.0;
-        self.btn_tip(c, r(rx, cy, 86.0, 34.0), "Edit (E)", Some(icons::SCISSORS), false, true, Action::EditClip(path.clone()), Some("Trim & mix audio in Editor"));
+        rx -= 96.0;
+        self.btn_tip(c, r(rx, cy, 90.0, 34.0), "Edit (E)", Some(icons::SCISSORS), false, true, Action::EditClip(path.clone()), Some("Trim & mix audio in Editor"));
         if parts_present.iter().filter(|&&b| b).count() >= 2 {
             rx -= 96.0;
             self.btn_tip(c, r(rx, cy, 90.0, 34.0), "Tracks", Some(icons::ADJUSTMENTS_HORIZONTAL), self.mixer_open, false, Action::ToggleMixer, Some("Adjust Game, Voice & Mic track volumes"));
         }
-        rx -= 136.0;
-        self.btn_tip(c, r(rx, cy, 130.0, 34.0), "Copy for Discord", Some(icons::BRAND_DISCORD), false, false, Action::ShareDiscord(path.clone()), Some("Compress & copy clip for Discord"));
+        rx -= 148.0;
+        self.btn_tip(c, r(rx, cy, 142.0, 34.0), "Copy for Discord", Some(icons::BRAND_DISCORD), false, false, Action::ShareDiscord(path.clone()), Some("Compress & copy clip for Discord"));
         rx -= 42.0;
         self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::COPY), false, false, Action::CopyClip(path.clone()), Some("Copy clip file to clipboard"));
         rx -= 42.0;
@@ -1776,7 +1732,7 @@ impl UiState {
         self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::TRASH), false, false, Action::DeleteClips(vec![path]), Some("Move clip to Trash (Del)"));
 
         if self.mixer_open {
-            self.draw_mixer_popup(c, area.right() - 20.0, cy - 8.0, parts_present, part_gains, &part_names);
+            self.draw_mixer_popup(c, area.right() - 16.0, bar_y - 4.0, parts_present, part_gains, &part_names);
         }
     }
 
@@ -1814,9 +1770,10 @@ impl UiState {
         let pw = 388.0;
         let ph = 82.0 + row_indices.len() as f32 * 40.0;
         let pop = r((anchor_right - pw).max(16.0), (anchor_bottom - ph).max(16.0), pw, ph);
-        c.shadow(pop, 12.0, 18.0, 0.70);
+        c.shadow(pop, 12.0, 8.0, 0.70);
         c.fill(pop, 12.0, C(0x181818, 0.98));
         c.ring(pop.grow(-0.5), 11.5, wa(0.22), 1.0);
+        let _ = self.hit_ex(pop, Action::Nop, CursorIcon::Default, None);
         c.text("Audio Track Mixer", r(pop.x + 14.0, pop.y + 10.0, 200.0, 24.0), 13.5, true, Al::L, TEXT);
         let modified = part_gains.iter().any(|&g| (g - 1.0).abs() > 0.02);
         if modified {
@@ -1851,22 +1808,6 @@ impl UiState {
         c.text(foot, r(pop.x + 14.0, pop.bottom() - 28.0, pop.w - 28.0, 20.0), 11.0, false, Al::L, SUB);
     }
 
-    fn dropdown_btn(&mut self, c: &mut Canvas, b: R, label: &str, icon: &'static str, open: bool, dimmed: bool, act: Action, tip: Option<&'static str>) {
-        let hov = self.hit_ex(b, act, CursorIcon::Pointer, tip);
-        let bg = if open {
-            C(0x282828, 1.0)
-        } else if hov {
-            C(0x222222, 1.0)
-        } else {
-            C(0x1b1b1b, 1.0)
-        };
-        c.fill(b, 8.0, bg);
-        c.ring(b.grow(-0.5), 7.5, if open { wa(0.36) } else if hov { wa(0.24) } else { wa(0.12) }, 1.0);
-        c.icon(icon, r(b.x + 8.0, b.y, 18.0, b.h), 15.0, if dimmed { DIM } else { SUB });
-        c.text(label, r(b.x + 30.0, b.y, (b.w - 56.0).max(20.0), b.h), 12.5, false, Al::L, if dimmed { DIM } else { TEXT });
-        c.icon(icons::CHEVRON_DOWN, r(b.right() - 24.0, b.y, 18.0, b.h), 14.0, if open { WHITE } else { SUB });
-    }
-
     fn track_spec_display(&self, spec: &str) -> (String, &'static str) {
         if spec.is_empty() {
             ("Same as system (All Desktop)".into(), icons::VOLUME)
@@ -1887,90 +1828,6 @@ impl UiState {
         }
     }
 
-    fn draw_audio_dropdown(&mut self, c: &mut Canvas, which: AudioDropdown, anchor: R) {
-        // Transparent full-window backdrop so clicking anywhere outside closes the menu
-        let _ = self.hit_ex(r(0.0, 0.0, self.w, self.h), Action::CloseAudioDropdown, CursorIcon::Default, None);
-
-        enum Item {
-            Header(&'static str),
-            Option(String, String, &'static str),
-        }
-        let mut items: Vec<Item> = Vec::new();
-        let current_val: String = match &which {
-            AudioDropdown::SoundDev => {
-                items.push(Item::Option(String::new(), "Same as system".into(), icons::VOLUME));
-                for (id, desc) in &self.out_devs {
-                    items.push(Item::Option(id.clone(), desc.clone(), Self::track_icon_for(desc)));
-                }
-                self.settings.sound_device.clone()
-            }
-            AudioDropdown::MicDev => {
-                items.push(Item::Option(String::new(), "Same as system".into(), icons::MICROPHONE));
-                for (id, desc) in &self.mic_devs {
-                    items.push(Item::Option(id.clone(), desc.clone(), icons::MICROPHONE));
-                }
-                self.settings.mic_device.clone()
-            }
-            AudioDropdown::Track(idx) => {
-                items.push(Item::Header("OUTPUTS & AUTO"));
-                items.push(Item::Option(String::new(), "Same as system (All Desktop)".into(), icons::VOLUME));
-                items.push(Item::Option("auto:voice".into(), "Voice Chat (Auto)".into(), icons::HEADSET));
-                for (id, desc) in &self.out_devs {
-                    items.push(Item::Option(format!("sink:{id}"), desc.clone(), Self::track_icon_for(desc)));
-                }
-                items.push(Item::Header("MICROPHONES"));
-                items.push(Item::Option("mic:".into(), "Default Microphone".into(), icons::MICROPHONE));
-                for (id, desc) in &self.mic_devs {
-                    items.push(Item::Option(format!("mic:{id}"), desc.clone(), icons::MICROPHONE));
-                }
-                self.settings.track_devices.get(*idx).cloned().unwrap_or_default()
-            }
-        };
-
-        let row_h = 30.0f32;
-        let hdr_h = 22.0f32;
-        let content_h: f32 = items.iter().map(|it| match it { Item::Header(_) => hdr_h, Item::Option(..) => row_h }).sum();
-        let mw = anchor.w.max(320.0).min(self.w - 32.0);
-        let mh = (content_h + 12.0).min(self.h - 40.0);
-        let mx = anchor.x.clamp(16.0, (self.w - mw - 16.0).max(16.0));
-        let my = if anchor.bottom() + 4.0 + mh <= self.h - 12.0 {
-            anchor.bottom() + 4.0
-        } else {
-            (anchor.y - 4.0 - mh).max(12.0)
-        };
-        let menu = r(mx, my, mw, mh);
-
-        c.shadow(menu, 10.0, 18.0, 0.72);
-        c.fill(menu, 10.0, C(0x191919, 0.99));
-        c.ring(menu.grow(-0.5), 9.5, wa(0.24), 1.0);
-
-        let mut iy = menu.y + 6.0;
-        for item in items {
-            match item {
-                Item::Header(title) => {
-                    if iy + hdr_h > menu.bottom() - 4.0 { break; }
-                    c.text(title, r(menu.x + 12.0, iy + 2.0, menu.w - 24.0, hdr_h - 2.0), 10.5, true, Al::L, DIM);
-                    iy += hdr_h;
-                }
-                Item::Option(val, label, ic) => {
-                    if iy + row_h > menu.bottom() - 4.0 { break; }
-                    let row = r(menu.x + 6.0, iy, menu.w - 12.0, row_h);
-                    let selected = val == current_val;
-                    let hov = self.hit_ex(row, Action::SelectAudioDropdown(which.clone(), val), CursorIcon::Pointer, None);
-                    if selected || hov {
-                        c.fill(row, 6.0, if selected { C(0x2b2b2b, 1.0) } else { C(0x232323, 1.0) });
-                    }
-                    c.icon(ic, r(row.x + 6.0, row.y, 18.0, row.h), 14.0, if selected { WHITE } else { SUB });
-                    c.text(&label, r(row.x + 28.0, row.y, row.w - 52.0, row.h), 12.5, selected, Al::L, if selected { WHITE } else { TEXT });
-                    if selected {
-                        c.icon(icons::CHECK, r(row.right() - 22.0, row.y, 16.0, row.h), 14.0, C(0x40d87a, 1.0));
-                    }
-                    iy += row_h;
-                }
-            }
-        }
-    }
-
     fn draw_editor(&mut self, c: &mut Canvas, area: R) {
         let Some(pl) = self.player.as_ref() else {
             self.page = Page::Library;
@@ -1983,7 +1840,7 @@ impl UiState {
 
         let side_w = if self.settings.column { 240.0 } else { 0.0 };
         if self.settings.column {
-            let side = r(area.x + 12.0, area.y + 12.0, side_w - 12.0, area.h - 24.0);
+            let side = r(area.x + 16.0, area.y + 16.0, side_w - 16.0, area.h - 32.0);
             c.fill(side, 10.0, WELL);
             c.text("Clips", r(side.x + 12.0, side.y + 10.0, side.w - 24.0, 22.0), 13.0, true, Al::L, SUB);
             let mut y = side.y + 38.0;
@@ -2002,8 +1859,9 @@ impl UiState {
 
         let ex = area.x + side_w + 16.0;
         let ew = area.w - side_w - 32.0;
-        let vid_h = (area.h - 210.0).max(180.0);
-        let vid = r(ex, area.y + 14.0, ew, vid_h);
+        // Below the picture: 12 + the buttons 32 + 12 + the timeline 88 + 16. Above it: 16.
+        let vid_h = (area.h - 176.0).max(180.0);
+        let vid = r(ex, area.y + 16.0, ew, vid_h);
 
         c.fill(vid, 10.0, C(0x050505, 1.0));
         if let Some(ref img) = frame {
@@ -2033,14 +1891,14 @@ impl UiState {
         self.btn(c, r(rx, ty, 104.0, 32.0), "Save new", Some(icons::SCISSORS), false, true, Action::CutSaveNew);
         rx -= 102.0;
         self.btn(c, r(rx, ty, 96.0, 32.0), "Overwrite", None, false, false, Action::CutOverwrite);
-        rx -= 136.0;
-        self.btn(c, r(rx, ty, 130.0, 32.0), "Copy for Discord", Some(icons::BRAND_DISCORD), false, false, Action::ShareDiscord(path.clone()));
+        rx -= 148.0;
+        self.btn(c, r(rx, ty, 142.0, 32.0), "Copy for Discord", Some(icons::BRAND_DISCORD), false, false, Action::ShareDiscord(path.clone()));
         rx -= 96.0;
         self.btn(c, r(rx, ty, 90.0, 32.0), "Tracks", Some(icons::ADJUSTMENTS_HORIZONTAL), self.mixer_open, false, Action::ToggleMixer);
 
         // 12-frame Timeline Strip + Audio Waveform + Master Gain Line + Draggable A/B Handles
         let tl = r(ex, ty + 44.0, ew, 88.0);
-        self.drag_bar = tl;
+        self.track = tl;
         c.sunk(tl, 8.0);
 
         let fw = tl.w / STRIP as f32;
@@ -2105,539 +1963,7 @@ impl UiState {
 
         // Multi-Track Audio Mixer Popup
         if self.mixer_open {
-            self.draw_mixer_popup(c, ex + ew, ty - 8.0, parts_present, part_gains, &part_names);
-        }
-    }
-
-    fn draw_settings(&mut self, c: &mut Canvas, area: R) {
-        c.set_clip(Some(area));
-        let pad = 28.0;
-        let col_w = (area.w - 2.0 * pad).min(860.0);
-        let x0 = area.x + (area.w - col_w) * 0.5;
-        let mut y = area.y + 22.0 - self.set_scroll;
-
-        let heading = |c: &mut Canvas, y: &mut f32, title: &str| {
-            c.text(title, r(x0, *y, col_w, 24.0), 15.0, true, Al::L, TEXT);
-            *y += 30.0;
-        };
-
-        // 0. Interface & UI Scaling (for large & ultrawide monitors like 3440x1440 / 4K)
-        heading(c, &mut y, "Interface & Display");
-        let eff_pct = (self.effective_scale() * 100.0).round() as u32;
-        c.text(&format!("UI scale ({eff_pct}%)"), r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
-        for (i, &(pct, lbl)) in UI_SCALES.iter().enumerate() {
-            let tip = if pct == 0 {
-                Some("Automatically scales on 1440p / 3440x1440 / 4K displays (Ctrl+0)")
-            } else {
-                Some("Set custom UI scale (Ctrl+ / Ctrl- to adjust anytime)")
-            };
-            self.btn_tip(c, r(x0 + 170.0 + i as f32 * 78.0, y, 70.0, 30.0), lbl, None, self.settings.ui_scale == pct, false, Action::SetUiScale(pct), tip);
-        }
-        y += 46.0;
-
-        // 1. Hotkeys & Clip Lengths
-        heading(c, &mut y, "Hotkeys & Clip Lengths");
-        let keys = self.settings.keys();
-        for (i, k) in keys.iter().enumerate() {
-            let row = r(x0, y, col_w, 42.0);
-            c.fill(row, 8.0, C(0x161616, 1.0));
-            let listening = self.listening_key == Some(Some(i));
-            let klbl = if listening { "Press key or mouse button...".into() } else { k.name() };
-            self.btn_tip(c, r(x0 + 8.0, y + 6.0, 152.0, 30.0), &klbl, Some(icons::KEYBOARD), listening, false, Action::KeyListen(i), Some("Click then press any keyboard combo or Mouse 3/4/5"));
-
-            // Clickable / editable length pill (supports "45", "1:30", "1.5 min")
-            let editing_this = self.editing_len.as_ref().is_some_and(|(idx, _)| *idx == i);
-            let llbl = if let Some((idx, ref txt)) = self.editing_len {
-                if idx == i { format!("{txt}|") } else { fmt_len(k.seconds) }
-            } else {
-                fmt_len(k.seconds)
-            };
-            self.btn_tip(c, r(x0 + 168.0, y + 6.0, 76.0, 30.0), &llbl, None, editing_this, false, Action::KeyLengthEdit(i), Some("Click to type custom length (e.g. 45, 1:30, 2 min)"));
-
-            // Smooth clip-length slider mapped to upstream stops (5s .. 10 min)
-            let sbar = r(x0 + 258.0, y + 14.0, col_w - 314.0, 14.0);
-            self.slider(c, sbar, settings::stop_place(k.seconds), Action::KeyLengthSlider(i), Some("Drag to set clip length (5s – 10 min)"));
-
-            if keys.len() > 1 {
-                self.btn_tip(c, r(x0 + col_w - 38.0, y + 6.0, 30.0, 30.0), "", Some(icons::X), false, false, Action::KeyRemove(i), Some("Remove hotkey"));
-            }
-            y += 48.0;
-        }
-        if keys.len() < KEYS {
-            self.btn(c, r(x0, y, 140.0, 30.0), "Add another key", Some(icons::PLUS), false, false, Action::KeyAdd);
-            y += 38.0;
-        }
-        if keys.iter().any(|k| k.is_mouse()) && app::mouse_needs_input_group() {
-            c.text("Hint: add user to the `input` group (`sudo usermod -aG input $USER`) for global Mouse 3/4/5 capture on Wayland.", r(x0, y, col_w, 20.0), 11.5, false, Al::L, RED);
-            y += 24.0;
-        }
-
-        // Continuous Record key
-        let rrec = r(x0, y, col_w, 40.0);
-        c.fill(rrec, 8.0, C(0x161616, 1.0));
-        c.text("Continuous recording key", r(x0 + 12.0, y, 220.0, 40.0), 13.0, false, Al::L, TEXT);
-        let rlist = self.listening_key == Some(None);
-        let rlbl = if rlist { "Press key...".into() } else { self.settings.record().map_or("None".into(), |k| k.name()) };
-        self.btn(c, r(x0 + col_w - 190.0, y + 6.0, 146.0, 28.0), &rlbl, Some(icons::PLAYER_RECORD), rlist, false, Action::RecordKeyListen);
-        if self.settings.record().is_some() {
-            self.btn(c, r(x0 + col_w - 36.0, y + 6.0, 28.0, 28.0), "", Some(icons::X), false, false, Action::RecordKeyClear);
-        }
-        y += 56.0;
-
-        // 2. Video Quality & Presets
-        heading(c, &mut y, "Video & Presets");
-        for (i, &(pid, pname, ph, pfps, pq)) in PRESETS.iter().enumerate() {
-            let active = self.settings.height == ph && self.settings.fps == pfps && self.settings.quality == pq;
-            self.btn(c, r(x0 + i as f32 * 116.0, y, 108.0, 32.0), pname, None, active, false, Action::Preset(pid));
-        }
-        y += 42.0;
-
-        // FPS quick buttons (30/60/120) + custom 10..240 slider
-        c.text(&format!("Frame rate: {} fps", self.settings.fps), r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
-        for (i, &(f, lbl)) in RATES.iter().enumerate() {
-            self.btn(c, r(x0 + 170.0 + i as f32 * 64.0, y, 56.0, 30.0), lbl, None, self.settings.fps == f, false, Action::SetFps(f));
-        }
-        let fbar = r(x0 + 372.0, y + 8.0, 240.0, 14.0);
-        let ff = (self.settings.fps.clamp(10, 240) as f32 - 10.0) / 230.0;
-        self.slider(c, fbar, ff, Action::FpsSlider, Some("Drag for custom FPS (10 – 240)"));
-        y += 40.0;
-
-        c.text("Resolution", r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
-        for (i, &(h, lbl)) in HEIGHTS.iter().enumerate() {
-            self.btn(c, r(x0 + 170.0 + i as f32 * 82.0, y, 74.0, 30.0), lbl, None, self.settings.height == h, false, Action::SetHeight(h));
-        }
-        y += 40.0;
-
-        c.text(&format!("Quality: {}", self.settings.quality), r(x0, y, 160.0, 28.0), 13.0, false, Al::L, SUB);
-        let qbar = r(x0 + 170.0, y + 7.0, 300.0, 14.0);
-        let qf = (self.settings.quality as f32 - 1.0) / 99.0;
-        self.slider(c, qbar, qf, Action::QualitySlider, Some("Encoding quality (1 – 100)"));
-        y += 44.0;
-
-        // Multi-Monitor & Auto Screen Selection
-        c.text("Capture screen", r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
-        let mut sx = x0 + 170.0;
-        let auto_on = self.settings.screen.is_empty();
-        self.btn_tip(
-            c,
-            r(sx, y, 138.0, 30.0),
-            "Automatic",
-            Some(icons::DEVICE_DESKTOP),
-            auto_on,
-            false,
-            Action::SetScreen(String::new()),
-            Some("Auto-selects primary / active game monitor seamlessly"),
-        );
-        sx += 146.0;
-        for scr in self.screens.clone() {
-            let lbl = format!("{} · {}x{}@{}Hz", scr.name, scr.w, scr.h, scr.hz);
-            let bw = (c.measure(&lbl, 12.0, false) + 28.0).clamp(120.0, 230.0);
-            if sx + bw > x0 + col_w {
-                y += 36.0;
-                sx = x0 + 170.0;
-            }
-            let active = self.settings.screen == scr.id;
-            self.btn_tip(
-                c,
-                r(sx, y, bw, 30.0),
-                &lbl,
-                None,
-                active,
-                false,
-                Action::SetScreen(scr.id),
-                Some("Lock recording to this monitor"),
-            );
-            sx += bw + 8.0;
-        }
-        if std::env::var("WAYLAND_DISPLAY").map_or(false, |v| !v.is_empty()) {
-            let rw = 166.0;
-            if sx + rw > x0 + col_w {
-                y += 36.0;
-                sx = x0 + 170.0;
-            }
-            self.btn_tip(
-                c,
-                r(sx, y, rw, 30.0),
-                "Change Wayland screen",
-                Some(icons::REFRESH),
-                false,
-                false,
-                Action::ResetWaylandScreen,
-                Some("Open KDE portal picker once to switch Wayland capture monitor"),
-            );
-        }
-        y += 42.0;
-
-        c.text("Replay buffer on disk (low RAM)", r(x0, y, 320.0, 28.0), 13.0, false, Al::L, TEXT);
-        self.toggle(c, r(x0 + col_w - 46.0, y + 2.0, 46.0, 24.0), self.settings.disk, Action::ToggleDisk);
-        y += 46.0;
-
-        // 3. Audio (PipeWire)
-        heading(c, &mut y, "Audio (PipeWire)");
-
-        // Track count mode selector: Auto | 1 | 2 | 3 | 4 | 5 | 6
-        c.text("Audio tracks", r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
-        let track_opts: [(u32, &str, &str); 7] = [
-            (0, "Auto", "Automatically records Game, Voice chat & Mic separately"),
-            (1, "1", "Record 1 custom assigned audio track"),
-            (2, "2", "Record 2 custom assigned audio tracks (+ full mix)"),
-            (3, "3", "Record 3 custom assigned audio tracks (+ full mix)"),
-            (4, "4", "Record 4 custom assigned audio tracks (+ full mix)"),
-            (5, "5", "Record 5 custom assigned audio tracks (+ full mix)"),
-            (6, "6", "Record 6 custom assigned audio tracks (+ full mix)"),
-        ];
-        let mut tx = x0 + 170.0;
-        for &(n, lbl, tip) in &track_opts {
-            let bw = if n == 0 { 68.0 } else { 42.0 };
-            self.btn_tip(c, r(tx, y, bw, 30.0), lbl, None, self.settings.audio_tracks == n, false, Action::SetAudioTracks(n), Some(tip));
-            tx += bw + 8.0;
-        }
-        y += 42.0;
-
-        if self.settings.audio_tracks == 0 {
-            // Card A: Desktop & Game Audio
-            let d_on = self.settings.desktop_audio;
-            let d_card = r(x0, y, col_w, 86.0);
-            c.fill(d_card, 10.0, C(0x161616, 1.0));
-            c.ring(d_card.grow(-0.5), 9.5, wa(if d_on { 0.14 } else { 0.07 }), 1.0);
-            c.icon(icons::VOLUME, r(d_card.x + 14.0, d_card.y + 12.0, 20.0, 20.0), 17.0, if d_on { TEXT } else { DIM });
-            c.text("Record desktop & game audio", r(d_card.x + 40.0, d_card.y + 10.0, 320.0, 24.0), 13.5, true, Al::L, if d_on { TEXT } else { SUB });
-            c.text(
-                if d_on { "On" } else { "Off" },
-                r(d_card.right() - 104.0, d_card.y + 10.0, 38.0, 24.0),
-                12.0,
-                true,
-                Al::R,
-                if d_on { C(0x40d87a, 1.0) } else { DIM },
-            );
-            self.toggle_tip(
-                c,
-                r(d_card.right() - 60.0, d_card.y + 10.0, 46.0, 24.0),
-                d_on,
-                Action::ToggleDesktopAudio,
-                Some("Turn desktop & game audio recording on or off"),
-            );
-
-            c.text("Sound device", r(d_card.x + 14.0, d_card.y + 44.0, 146.0, 30.0), 12.5, false, Al::L, if d_on { SUB } else { DIM });
-            let d_lbl = if !d_on {
-                "Disabled — click to enable desktop audio".into()
-            } else if self.settings.sound_device.is_empty() {
-                "Same as system".into()
-            } else {
-                self.out_devs.iter().find(|d| d.0 == self.settings.sound_device).map_or(self.settings.sound_device.clone(), |d| d.1.clone())
-            };
-            let d_rect = r(d_card.x + 166.0, d_card.y + 44.0, 360.0, 30.0);
-            let d_open = self.audio_dropdown.as_ref().is_some_and(|(w, _)| *w == AudioDropdown::SoundDev);
-            self.dropdown_btn(
-                c,
-                d_rect,
-                &d_lbl,
-                if d_on { icons::VOLUME } else { icons::VOLUME_OFF },
-                d_open,
-                !d_on,
-                if d_on { Action::ToggleAudioDropdown(AudioDropdown::SoundDev, d_rect) } else { Action::ToggleDesktopAudio },
-                Some(if d_on {
-                    "Choose output device. Keep on \"Same as system\" so voice chat gets its own track"
-                } else {
-                    "Desktop & game audio is currently muted. Click to enable"
-                }),
-            );
-            y += 96.0;
-
-            // Card B: Microphone
-            let m_on = self.settings.mic;
-            let m_card = r(x0, y, col_w, 122.0);
-            c.fill(m_card, 10.0, C(0x161616, 1.0));
-            c.ring(m_card.grow(-0.5), 9.5, wa(if m_on { 0.14 } else { 0.07 }), 1.0);
-            c.icon(icons::MICROPHONE, r(m_card.x + 14.0, m_card.y + 12.0, 20.0, 20.0), 17.0, if m_on { TEXT } else { DIM });
-            c.text("Record microphone", r(m_card.x + 40.0, m_card.y + 10.0, 320.0, 24.0), 13.5, true, Al::L, if m_on { TEXT } else { SUB });
-            c.text(
-                if m_on { "On" } else { "Off" },
-                r(m_card.right() - 104.0, m_card.y + 10.0, 38.0, 24.0),
-                12.0,
-                true,
-                Al::R,
-                if m_on { C(0x40d87a, 1.0) } else { DIM },
-            );
-            self.toggle_tip(
-                c,
-                r(m_card.right() - 60.0, m_card.y + 10.0, 46.0, 24.0),
-                m_on,
-                Action::ToggleMic,
-                Some("Turn microphone recording on or off"),
-            );
-
-            c.text("Input device", r(m_card.x + 14.0, m_card.y + 44.0, 146.0, 30.0), 12.5, false, Al::L, if m_on { SUB } else { DIM });
-            let m_lbl = if !m_on {
-                "Disabled — click to enable microphone".into()
-            } else if self.settings.mic_device.is_empty() {
-                "Same as system".into()
-            } else {
-                self.mic_devs.iter().find(|d| d.0 == self.settings.mic_device).map_or(self.settings.mic_device.clone(), |d| d.1.clone())
-            };
-            let m_rect = r(m_card.x + 166.0, m_card.y + 44.0, 360.0, 30.0);
-            let m_open = self.audio_dropdown.as_ref().is_some_and(|(w, _)| *w == AudioDropdown::MicDev);
-            self.dropdown_btn(
-                c,
-                m_rect,
-                &m_lbl,
-                if m_on { icons::MICROPHONE } else { icons::MICROPHONE_OFF },
-                m_open,
-                !m_on,
-                if m_on { Action::ToggleAudioDropdown(AudioDropdown::MicDev, m_rect) } else { Action::ToggleMic },
-                Some(if m_on {
-                    "Choose which microphone input to record"
-                } else {
-                    "Microphone recording is currently off. Click to enable"
-                }),
-            );
-
-            c.text(&format!("Mic volume: {}%", self.settings.mic_volume), r(m_card.x + 14.0, m_card.y + 84.0, 146.0, 26.0), 12.5, false, Al::L, if m_on { SUB } else { DIM });
-            let mbar = r(m_card.x + 166.0, m_card.y + 90.0, 360.0, 14.0);
-            let mf = self.settings.mic_volume as f32 / 200.0;
-            self.slider(c, mbar, mf, Action::MicVolSlider, Some("Microphone recording gain (0% – 200%)"));
-            y += 132.0;
-
-            // Multi-track audio explanation & live status callout
-            let voice_sep_on = self.settings.desktop_audio && self.settings.sound_device.is_empty();
-            let card = r(x0, y, col_w, 74.0);
-            c.fill(card, 10.0, C(0x161616, 1.0));
-            c.ring(card.grow(-0.5), 9.5, if voice_sep_on { C(0x3fd87a, 0.25) } else { wa(0.10) }, 1.0);
-            c.icon(icons::ADJUSTMENTS_HORIZONTAL, r(card.x + 12.0, card.y + 10.0, 18.0, 18.0), 15.0, if voice_sep_on { C(0x40d87a, 1.0) } else { SUB });
-            c.text("Separate audio tracks (Game · Voice · Microphone)", r(card.x + 36.0, card.y + 9.0, 360.0, 20.0), 12.5, true, Al::L, TEXT);
-            let badge_txt = if voice_sep_on { "Voice split active" } else { "Voice split off" };
-            let badge_col = if voice_sep_on { C(0x40d87a, 1.0) } else { C(0xf5b942, 1.0) };
-            c.text(badge_txt, r(card.right() - 140.0, card.y + 9.0, 126.0, 20.0), 11.5, true, Al::R, badge_col);
-            c.text(
-                "If your friend was too loud, turn them down afterwards. Quantize records the game, the voice chat, and your",
-                r(card.x + 14.0, card.y + 32.0, card.w - 28.0, 18.0), 11.5, false, Al::L, SUB,
-            );
-            c.text(
-                "microphone as separate tracks. Voice chat gets its own track only while \"Sound device\" is \"Same as system\".",
-                r(card.x + 14.0, card.y + 49.0, card.w - 28.0, 18.0), 11.5, false, Al::L, SUB,
-            );
-            y += 90.0;
-        } else {
-            // Custom multi-track assignment card (1..=6 user-assigned PipeWire tracks)
-            let n_tracks = self.settings.audio_tracks.clamp(1, crate::audio::MAX_PARTS as u32) as usize;
-            let has_mic_track = self.settings.track_devices[..n_tracks].iter().any(|s| s.starts_with("mic:"));
-            let card_h = 46.0 + n_tracks as f32 * 40.0 + if has_mic_track { 38.0 } else { 0.0 } + 30.0;
-            let t_card = r(x0, y, col_w, card_h);
-            c.fill(t_card, 10.0, C(0x161616, 1.0));
-            c.ring(t_card.grow(-0.5), 9.5, C(0x3fd87a, 0.25), 1.0);
-            c.icon(icons::ADJUSTMENTS_HORIZONTAL, r(t_card.x + 14.0, t_card.y + 12.0, 18.0, 18.0), 16.0, C(0x40d87a, 1.0));
-            c.text(
-                &format!("Assigned audio tracks ({n_tracks} {})", if n_tracks == 1 { "track" } else { "tracks" }),
-                r(t_card.x + 38.0, t_card.y + 10.0, 320.0, 22.0),
-                13.5,
-                true,
-                Al::L,
-                TEXT,
-            );
-            c.text(
-                if n_tracks >= 2 { "Saved separately + full mix" } else { "Single track" },
-                r(t_card.right() - 210.0, t_card.y + 10.0, 196.0, 22.0),
-                11.5,
-                true,
-                Al::R,
-                C(0x40d87a, 1.0),
-            );
-
-            let mut ry = t_card.y + 42.0;
-            for i in 0..n_tracks {
-                let spec = self.settings.track_devices[i].clone();
-                let (lbl, ic) = self.track_spec_display(&spec);
-                let badge = r(t_card.x + 14.0, ry + 2.0, 74.0, 26.0);
-                c.fill(badge, 6.0, C(0x222222, 1.0));
-                c.text(&format!("Track {}", i + 1), badge, 12.0, true, Al::C, TEXT);
-
-                let dd_rect = r(t_card.x + 100.0, ry, (col_w - 116.0).min(460.0), 30.0);
-                let dd_open = self.audio_dropdown.as_ref().is_some_and(|(w, _)| *w == AudioDropdown::Track(i));
-                self.dropdown_btn(
-                    c,
-                    dd_rect,
-                    &lbl,
-                    ic,
-                    dd_open,
-                    false,
-                    Action::ToggleAudioDropdown(AudioDropdown::Track(i), dd_rect),
-                    Some("Click to assign an audio output, virtual channel, voice chat, or microphone to this track"),
-                );
-                ry += 40.0;
-            }
-
-            if has_mic_track {
-                c.text(&format!("Mic volume: {}%", self.settings.mic_volume), r(t_card.x + 14.0, ry + 4.0, 146.0, 26.0), 12.5, false, Al::L, SUB);
-                let mbar = r(t_card.x + 166.0, ry + 10.0, 360.0, 14.0);
-                let mf = self.settings.mic_volume as f32 / 200.0;
-                self.slider(c, mbar, mf, Action::MicVolSlider, Some("Microphone gain applied to microphone tracks (0% – 200%)"));
-                ry += 38.0;
-            }
-
-            c.text(
-                "Each track is recorded separately and mixed into Track 1 (Quantize) for universal playback; adjust levels anytime in Editor.",
-                r(t_card.x + 14.0, ry + 2.0, t_card.w - 28.0, 20.0),
-                11.0,
-                false,
-                Al::L,
-                SUB,
-            );
-            y += card_h + 16.0;
-        }
-
-        // 4. Clips, Folder & Storage Limit
-        heading(c, &mut y, "Clips & Storage");
-        c.text("Save folder", r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
-        c.text(&self.settings.folder.display().to_string(), r(x0 + 170.0, y, col_w - 280.0, 30.0), 12.5, false, Al::L, TEXT);
-        self.btn(c, r(x0 + col_w - 96.0, y, 96.0, 30.0), "Browse", Some(icons::FOLDER), false, false, Action::BrowseFolder);
-        y += 38.0;
-
-        let (_, tok_on) = settings::name_parts(&self.settings.name);
-        c.text("Clip name parts", r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
-        for (i, tok) in settings::TOKENS.iter().enumerate() {
-            self.btn(c, r(x0 + 170.0 + i as f32 * 88.0, y, 80.0, 28.0), tok, None, tok_on[i], false, Action::ToggleNameToken(i));
-        }
-        let d_ex = DATES.get(self.settings.date as usize).copied().unwrap_or(DATES[0]);
-        self.btn(c, r(x0 + 444.0, y, 118.0, 28.0), d_ex, Some(icons::CALENDAR), false, false, Action::CycleDate);
-        y += 38.0;
-
-        c.text("Per-game subfolders", r(x0, y, 300.0, 28.0), 13.0, false, Al::L, TEXT);
-        self.toggle(c, r(x0 + col_w - 46.0, y + 2.0, 46.0, 24.0), self.settings.folders, Action::ToggleFolders);
-        y += 38.0;
-
-        c.text("Storage limit (Trash oldest)", r(x0, y, 190.0, 30.0), 13.0, false, Al::L, SUB);
-        for (i, &(gb, lbl)) in tidy::LIMITS.iter().enumerate() {
-            self.btn(c, r(x0 + 200.0 + i as f32 * 78.0, y, 70.0, 28.0), lbl, None, self.settings.limit_gb == gb, false, Action::SetLimitGb(gb));
-        }
-        y += 46.0;
-
-        // 5. Discord & Notifications
-        heading(c, &mut y, "Discord & Notifications");
-        c.text("Discord upload limit", r(x0, y, 190.0, 30.0), 13.0, false, Al::L, SUB);
-        for (i, &(mb, lbl)) in share::LIMITS.iter().enumerate() {
-            self.btn(c, r(x0 + 200.0 + i as f32 * 82.0, y, 74.0, 28.0), lbl, None, self.settings.discord_mb == mb, false, Action::SetDiscordMb(mb));
-        }
-        y += 38.0;
-
-        c.text("Discord Rich Presence", r(x0, y, 300.0, 28.0), 13.0, false, Al::L, TEXT);
-        self.toggle(c, r(x0 + col_w - 46.0, y + 2.0, 46.0, 24.0), self.settings.discord, Action::ToggleDiscord);
-        y += 34.0;
-
-        c.text("Show corner popup on save", r(x0, y, 300.0, 28.0), 13.0, false, Al::L, TEXT);
-        self.toggle(c, r(x0 + col_w - 46.0, y + 2.0, 46.0, 24.0), self.settings.popup, Action::TogglePopup);
-        y += 34.0;
-
-        c.text("Popup corner", r(x0, y, 160.0, 28.0), 13.0, false, Al::L, SUB);
-        for (i, lbl) in CORNERS.iter().enumerate() {
-            self.btn(c, r(x0 + 170.0 + i as f32 * 108.0, y, 100.0, 28.0), lbl, None, self.settings.corner == i as u32, false, Action::SetCorner(i as u32));
-        }
-        y += 38.0;
-
-        c.text("Play sound cue on save", r(x0, y, 300.0, 28.0), 13.0, false, Al::L, TEXT);
-        self.toggle(c, r(x0 + col_w - 46.0, y + 2.0, 46.0, 24.0), self.settings.sound, Action::ToggleSound);
-        y += 46.0;
-
-        // 6. System, Games & Diagnostics
-        heading(c, &mut y, "System & Games");
-        c.text("Start on login (XDG autostart)", r(x0, y, 300.0, 28.0), 13.0, false, Al::L, TEXT);
-        self.toggle(c, r(x0 + col_w - 46.0, y + 2.0, 46.0, 24.0), self.autostart, Action::ToggleAutostart);
-        y += 34.0;
-
-        c.text("Check for updates & refresh game list", r(x0, y, 300.0, 28.0), 13.0, false, Al::L, TEXT);
-        self.toggle(c, r(x0 + col_w - 46.0, y + 2.0, 46.0, 24.0), self.settings.updates, Action::ToggleUpdates);
-        y += 34.0;
-
-        c.text("Write diagnostic log", r(x0, y, 220.0, 28.0), 13.0, false, Al::L, TEXT);
-        self.btn(c, r(x0 + col_w - 176.0, y, 118.0, 28.0), "Open log folder", Some(icons::FILE_TEXT), false, false, Action::OpenLogFolder);
-        self.toggle(c, r(x0 + col_w - 46.0, y + 2.0, 46.0, 24.0), self.settings.log, Action::ToggleLog);
-        y += 42.0;
-
-        // Custom games
-        c.text("Custom games", r(x0, y, 160.0, 28.0), 13.0, false, Al::L, SUB);
-        self.btn(c, r(x0 + 170.0, y, 160.0, 28.0), "Add a missing game", Some(icons::PLUS), self.add_game_open, false, Action::ToggleAddGameMenu);
-        y += 34.0;
-        if self.add_game_open {
-            for (exe, name) in self.running_apps.clone().into_iter().take(6) {
-                self.btn(c, r(x0 + 170.0, y, 300.0, 26.0), &name, Some(icons::DEVICE_GAMEPAD_2), false, false, Action::AddRunningGame(exe, name.clone()));
-                y += 30.0;
-            }
-        }
-        for (i, (exe, name)) in self.settings.games.clone().into_iter().enumerate() {
-            c.text(&format!("{name} ({exe})"), r(x0 + 170.0, y, 360.0, 26.0), 12.0, false, Al::L, TEXT);
-            self.btn(c, r(x0 + col_w - 34.0, y, 28.0, 24.0), "", Some(icons::X), false, false, Action::RemoveGame(i));
-            y += 30.0;
-        }
-        y += 14.0;
-
-        // Footer: Values subpage + Update check
-        self.btn(c, r(x0, y, 176.0, 34.0), "Technical values", Some(icons::GAUGE), false, false, Action::Page(Page::Values));
-        let ulbl = match &self.update_state {
-            update::State::Asking => "Checking...".into(),
-            update::State::Newest => format!("Up to date (v{})", update::VERSION),
-            update::State::Failed => "Check failed — Retry".into(),
-            update::State::New(v) => format!("Install v{v}"),
-            update::State::Loading(v, _) => format!("Downloading v{v}..."),
-            update::State::Unknown => format!("Check updates (v{})", update::VERSION),
-        };
-        let uact = if matches!(self.update_state, update::State::New(_)) { Action::InstallUpdate } else { Action::CheckUpdate };
-        self.btn(c, r(x0 + 188.0, y, 200.0, 34.0), &ulbl, Some(icons::DOWNLOAD), false, false, uact);
-        y += 60.0;
-
-        let max_scroll = ((y + self.set_scroll) - area.bottom()).max(0.0);
-        self.set_max_scroll = max_scroll;
-        self.set_scroll_target = self.set_scroll_target.clamp(0.0, max_scroll);
-        self.set_scroll = self.set_scroll.clamp(0.0, max_scroll);
-        c.set_clip(None);
-
-        // Slim interactive scrollbar thumb on the right edge
-        if max_scroll > 1.0 {
-            let track = r(area.right() - 10.0, area.y + 8.0, 6.0, area.h - 16.0);
-            let view_frac = (area.h / (area.h + max_scroll)).clamp(0.12, 1.0);
-            let thumb_h = (track.h * view_frac).max(32.0);
-            let thumb_y = track.y + (self.set_scroll / max_scroll) * (track.h - thumb_h);
-            let hov = self.hit_ex(r(track.x - 6.0, track.y, 16.0, track.h), Action::ScrollBarSet, CursorIcon::NsResize, None)
-                || self.dragging == Some(Action::ScrollBarSet);
-            c.fill(r(track.x, thumb_y, if hov { 6.0 } else { 4.0 }, thumb_h), 3.0, if hov { wa(0.45) } else { wa(0.20) });
-        }
-    }
-
-    fn draw_values(&mut self, c: &mut Canvas, area: R) {
-        let pad = 28.0;
-        let x0 = area.x + pad;
-        let mut y = area.y + 20.0;
-        self.btn(c, r(x0, y, 110.0, 30.0), "Settings", Some(icons::ARROW_LEFT), false, false, Action::Page(Page::Settings));
-        c.text("Technical Values", r(x0 + 124.0, y, 260.0, 30.0), 16.0, true, Al::L, TEXT);
-        y += 46.0;
-
-        let mut map: HashMap<&str, &str> = HashMap::new();
-        for line in self.stats_text.lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                map.insert(k, v);
-            }
-        }
-        let get = |k: &str| map.get(k).copied().unwrap_or("—");
-        let rows = [
-            ("Encoder backend", get("encoder").to_string()),
-            ("Conversion pipeline", get("conversion").to_string()),
-            ("Active screen", get("screen").to_string()),
-            ("Source mode", get("source").to_string()),
-            ("Output video", get("video").to_string()),
-            ("Bitrate target", format!("{} Mbit/s", get("limit").parse::<f64>().unwrap_or(0.0) / 1e6)),
-            ("Frames / Late", format!("{} / {}", get("frames"), get("late"))),
-            ("New screen images / Encoded", format!("{} / {}", get("images"), get("encoded"))),
-            ("Replay buffer", format!("{} (RAM {}, disk={})", size_name(get("ring").parse().unwrap_or(0)), size_name(get("ram").parse().unwrap_or(0)), get("disk"))),
-            ("Capture lost count", get("lost").to_string()),
-            ("Audio tracks / buffer", format!("{} tracks, {}", get("tracks"), size_name(get("sound").parse().unwrap_or(0)))),
-            ("Audio devices", format!("{} | {}", get("dev0"), get("dev1"))),
-            ("Audio opens / resyncs", format!("{} / {}", get("opens"), get("jumps"))),
-            ("Last save", format!("{} ms, {}", get("saved_ms"), size_name(get("saved_bytes").parse().unwrap_or(0)))),
-        ];
-        for (k, v) in rows {
-            let row = r(x0, y, (area.w - 2.0 * pad).min(760.0), 34.0);
-            c.fill(row, 6.0, C(0x151515, 1.0));
-            c.text(k, r(row.x + 12.0, row.y, 240.0, row.h), 12.5, false, Al::L, SUB);
-            c.text(&v, r(row.x + 260.0, row.y, row.w - 272.0, row.h), 12.5, true, Al::L, TEXT);
-            y += 38.0;
+            self.draw_mixer_popup(c, ex + ew, ty - 12.0, parts_present, part_gains, &part_names);
         }
     }
 
@@ -2684,9 +2010,6 @@ impl UiState {
             }
             Action::MicVolSlider => {
                 self.settings.mic_volume = ((frac * 200.0).round() as u32).clamp(0, 200);
-            }
-            Action::FpsSlider => {
-                self.settings.fps = (10.0 + frac as f32 * 230.0).round() as u32;
             }
             Action::KeyLengthSlider(i) => {
                 let s = settings::stops();
@@ -2774,34 +2097,8 @@ impl UiState {
             return;
         }
 
-        // Inline custom clip-length input ("45", "1:30", "1.5 min")
-        if let Some((idx, mut text)) = self.editing_len.take() {
-            match &ev.logical_key {
-                WKey::Named(NamedKey::Escape) => {}
-                WKey::Named(NamedKey::Enter) => {
-                    if let Some(sec) = settings::parse_length(&text) {
-                        let mut ks = self.settings.keys();
-                        if let Some(k) = ks.get_mut(idx) {
-                            k.seconds = sec;
-                            self.settings.set_keys(ks);
-                        }
-                        self.save_settings();
-                    } else {
-                        self.notify("Invalid length (try 45, 1:30, or 2 min)", true);
-                    }
-                }
-                WKey::Named(NamedKey::Backspace) => {
-                    text.pop();
-                    self.editing_len = Some((idx, text));
-                }
-                WKey::Character(s) if !self.mods.control_key() => {
-                    text.push_str(s.as_str());
-                    self.editing_len = Some((idx, text));
-                }
-                _ => {
-                    self.editing_len = Some((idx, text));
-                }
-            }
+        // A value in a field ("45", "1:30", "900")
+        if self.edit_key(&ev.logical_key) {
             return;
         }
 
@@ -2821,10 +2118,9 @@ impl UiState {
         match &ev.logical_key {
             WKey::Named(NamedKey::Escape) => {
                 if self.confirm_delete.is_some() { self.confirm_delete = None; }
-                else if self.audio_dropdown.is_some() { self.audio_dropdown = None; }
+                else if self.menu.is_some() { self.menu = None; }
                 else if self.mixer_open { self.mixer_open = false; }
                 else if self.fullscreen { self.execute(Action::ToggleFullscreen, canvas); }
-                else if self.page == Page::Values { self.page = Page::Settings; }
                 else if self.page != Page::Library { self.execute(Action::Page(Page::Library), canvas); }
             }
             WKey::Named(NamedKey::Space) if matches!(self.page, Page::Viewer | Page::Editor) => self.execute(Action::PlayPause, canvas),
@@ -2867,17 +2163,18 @@ impl UiState {
             }
             WKey::Character(ch) => match (ctrl, ch.as_str().to_lowercase().as_str()) {
                 (true, "1") => self.execute(Action::Page(Page::Library), canvas),
-                (true, "2") if self.player.is_some() => self.execute(Action::Page(Page::Editor), canvas),
+                (true, "2") => self.execute(Action::Page(Page::Editor), canvas),
                 (true, "3") => self.execute(Action::Page(Page::Settings), canvas),
+                (true, "4") => self.execute(Action::Page(Page::Values), canvas),
                 (true, "+") | (true, "=") => {
                     let cur = if self.settings.ui_scale == 0 { (self.effective_scale() / self.os_scale * 100.0).round() as u32 } else { self.settings.ui_scale };
-                    let next = (cur + 25).min(200);
+                    let next = (cur / 25 * 25 + 25).min(250);
                     self.execute(Action::SetUiScale(next), canvas);
                     self.notify(format!("UI scale: {next}%"), false);
                 }
                 (true, "-") => {
                     let cur = if self.settings.ui_scale == 0 { (self.effective_scale() / self.os_scale * 100.0).round() as u32 } else { self.settings.ui_scale };
-                    let next = cur.saturating_sub(25).max(100);
+                    let next = (cur.div_ceil(25) * 25).saturating_sub(25).max(75);
                     self.execute(Action::SetUiScale(next), canvas);
                     self.notify(format!("UI scale: {next}%"), false);
                 }
@@ -2885,6 +2182,7 @@ impl UiState {
                     self.execute(Action::SetUiScale(0), canvas);
                     self.notify("UI scale: Auto", false);
                 }
+                (true, "b") if self.settings.sidebar => self.execute(Action::SetSidebar(true, !self.settings.sidebar_wide), canvas),
                 (true, "f") => { self.page = Page::Library; self.search_focus = true; }
                 (true, "z") => self.execute(Action::UndoDelete, canvas),
                 (true, "s") if self.page == Page::Editor => self.execute(Action::CutSaveNew, canvas),
@@ -3052,16 +2350,18 @@ impl ApplicationHandler for UiApp {
                     MouseScrollDelta::LineDelta(_, y) => -y * 88.0,
                     MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / self.state.scale * 1.4,
                 };
-                match self.state.page {
+                if let Some(m) = self.state.menu.as_mut() {
+                    // The wheel moves the list, not the page below it.
+                    m.scroll = (m.scroll + dy).clamp(0.0, m.max_scroll);
+                } else { match self.state.page {
                     Page::Library => {
                         self.state.lib_scroll_target = (self.state.lib_scroll_target + dy).clamp(0.0, self.state.lib_max_scroll);
                     }
-                    Page::Settings => {
-                        self.state.audio_dropdown = None;
+                    Page::Settings | Page::Values => {
                         self.state.set_scroll_target = (self.state.set_scroll_target + dy).clamp(0.0, self.state.set_max_scroll);
                     }
                     _ => {}
-                }
+                } }
                 self.dirty = true;
                 if let Some(ref w) = self.window { w.request_redraw(); }
             }
@@ -3093,7 +2393,7 @@ impl ApplicationHandler for UiApp {
                     let (mx, my) = self.state.mouse;
                     if state == ElementState::Pressed {
                         self.state.search_focus = false;
-                        self.state.editing_len = None;
+                        self.state.commit_edit();
                         // Check topmost matching hit rect
                         let hit = self.state.hits.iter().rev().find(|h| h.rect.has(mx, my)).map(|h| (h.rect, h.action.clone()));
                         if let Some((rect, act)) = hit {
@@ -3106,16 +2406,17 @@ impl ApplicationHandler for UiApp {
                                     | Action::PartGainSlider(_)
                                     | Action::QualitySlider
                                     | Action::MicVolSlider
-                                    | Action::FpsSlider
-                                    | Action::KeyLengthSlider(_)
+                                                            | Action::KeyLengthSlider(_)
                                     | Action::ScrollBarLib
                                     | Action::ScrollBarSet
                             ) {
-                                if matches!(act, Action::PartGainSlider(_) | Action::QualitySlider | Action::MicVolSlider | Action::FpsSlider | Action::KeyLengthSlider(_)) {
+                                if matches!(act, Action::PartGainSlider(_) | Action::QualitySlider | Action::MicVolSlider | Action::KeyLengthSlider(_)) {
                                     // Convert padded hit rect back to visual bar bounds
                                     self.state.drag_bar = r(rect.x + 6.0, rect.y + 6.0, (rect.w - 12.0).max(1.0), (rect.h - 12.0).max(1.0));
                                 } else if matches!(act, Action::ScrollBarLib | Action::ScrollBarSet) {
                                     self.state.drag_bar = rect;
+                                } else {
+                                    self.state.drag_bar = self.state.track;
                                 }
                                 self.state.dragging = Some(act);
                                 self.state.apply_drag(mx, my);
@@ -3126,7 +2427,7 @@ impl ApplicationHandler for UiApp {
                         }
                     } else {
                         if let Some(d) = self.state.dragging.take() {
-                            if matches!(d, Action::QualitySlider | Action::MicVolSlider | Action::FpsSlider | Action::KeyLengthSlider(_)) {
+                            if matches!(d, Action::QualitySlider | Action::MicVolSlider | Action::KeyLengthSlider(_)) {
                                 self.state.save_settings();
                             }
                         } else if let Some((rect, act)) = self.state.pressed.take() {
@@ -3242,7 +2543,15 @@ pub fn shots(out_dir: &Path, clips_dir: &Path) {
         }
     }
 
-    let mut canvas = Canvas::new(WIN.0 as u32, WIN.1 as u32, 1.0);
+    // Another window: QUANTIZE_SHOTS=3440x1440@1.5
+    let size = std::env::var("QUANTIZE_SHOTS").ok().and_then(|v| {
+        let (wh, k) = v.split_once('@').unwrap_or((&v, "1"));
+        let (w, h) = wh.split_once('x')?;
+        Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?, k.parse::<f32>().ok()?))
+    });
+    let (pw, ph, k) = size.unwrap_or((WIN.0 as u32, WIN.1 as u32, 1.0));
+    st.resize(pw, ph, k);
+    let mut canvas = Canvas::new(pw, ph, k);
     // 1. Library
     st.page = Page::Library;
     st.draw(&mut canvas);
@@ -3269,36 +2578,27 @@ pub fn shots(out_dir: &Path, clips_dir: &Path) {
         st.player = None;
     }
 
-    // 4. Settings (Auto audio mode)
+    // 4. Settings, each section, and the other place of the tabs
     st.page = Page::Settings;
-    st.out_devs = crate::audio::devices(false);
-    st.mic_devs = crate::audio::devices(true);
-    st.settings.audio_tracks = 0;
-    st.set_scroll = 360.0;
-    st.set_scroll_target = 360.0;
+    for (sec, _, _) in SECTIONS {
+        st.section = sec;
+        st.draw(&mut canvas);
+        let _ = canvas.save_png(&out_dir.join(format!("settings-{}.png", format!("{sec:?}").to_lowercase())));
+    }
+    st.section = Section::Video;
+    st.settings.sidebar = !st.settings.sidebar;
     st.draw(&mut canvas);
-    let _ = canvas.save_png(&out_dir.join("settings.png"));
+    let _ = canvas.save_png(&out_dir.join("settings-other-tabs.png"));
+    st.settings.sidebar = !st.settings.sidebar;
 
-    // 4b. Settings (Custom 4 audio tracks + open dropdown menu)
+    // 4b. Own tracks, and the list for one of them
+    st.section = Section::Audio;
     st.settings.audio_tracks = 4;
-    if st.out_devs.len() >= 3 {
-        st.settings.track_devices[0] = format!("sink:{}", st.out_devs[0].0);
-        st.settings.track_devices[1] = format!("sink:{}", st.out_devs[2].0);
-        st.settings.track_devices[2] = format!("sink:{}", st.out_devs[1].0);
-    }
-    if let Some((mic_id, _)) = st.mic_devs.last() {
-        st.settings.track_devices[3] = format!("mic:{mic_id}");
-    }
-    st.set_scroll = 410.0;
-    st.set_scroll_target = 410.0;
+    st.menu = Some(OpenMenu { menu: Menu::Track(1), anchor: None, bounds: R::default(), scroll: 0.0, max_scroll: 0.0 });
     st.draw(&mut canvas);
-    // Open Track 2's dropdown at its exact rendered button rect
-    if let Some(h) = st.hits.iter().find(|h| matches!(h.action, Action::ToggleAudioDropdown(AudioDropdown::Track(1), _))) {
-        st.audio_dropdown = Some((AudioDropdown::Track(1), h.rect));
-    }
-    st.draw(&mut canvas);
-    let _ = canvas.save_png(&out_dir.join("settings_custom_tracks.png"));
-    st.audio_dropdown = None;
+    let _ = canvas.save_png(&out_dir.join("settings-custom-tracks.png"));
+    st.menu = None;
+    st.settings.audio_tracks = 0;
 
     // 5. Values
     st.page = Page::Values;
@@ -3327,6 +2627,91 @@ pub fn shots(out_dir: &Path, clips_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing sticks out of the page or lies on its neighbour, for all sections, sizes and both places of the tabs.
+    #[test]
+    fn controls_have_their_own_place() {
+        let mut st = UiState::new(false, true);
+        st.settings = Settings { fps: 97, height: 900, quality: 33, ui_scale: 110, limit_gb: 77, discord_mb: 33, audio_tracks: 6, ..Default::default() };
+        while let Some(k) = st.settings.next_key() {
+            st.settings.more.push(k);
+        }
+        st.settings.games.push(("game.exe".into(), "A game with quite a long name".into()));
+        for (w, h, k) in [(880, 560, 1.0), (1120, 683, 1.0), (1280, 773, 1.0), (3440, 1440, 1.5), (3840, 2160, 2.0)] {
+            let mut c = Canvas::new(w, h, k);
+            st.resize(w, h, k);
+            for (sidebar, wide) in [(true, true), (true, false), (false, false)] {
+                (st.settings.sidebar, st.settings.sidebar_wide) = (sidebar, wide);
+                st.settings.audio_tracks = if wide { 6 } else { 0 };
+                for (page, sec) in SECTIONS.iter().map(|s| (Page::Settings, s.0)).chain([(Page::Library, Section::General), (Page::Values, Section::General)]) {
+                    (st.page, st.section) = (page, sec);
+                    st.draw(&mut c);
+                    let main = st.main_area();
+                    let what = format!("{w}x{h} sidebar {sidebar} wide {wide} {page:?} {sec:?}");
+                    // The sidebar takes clicks over its whole width, without spaces.
+                    let hits: Vec<R> = st.hits.iter().filter(|x| x.rect.x > 0.0 && x.rect.h > 0.0).map(|x| x.rect).collect();
+                    assert!(hits.len() > 3, "{what}");
+                    for (i, a) in hits.iter().enumerate() {
+                        assert!(a.x >= main.x - 0.5 && a.right() <= main.right() + 0.5, "{what}: {a:?} is not in {main:?}");
+                        if a.y < main.y {
+                            assert!((a.y - (main.y - a.bottom())).abs() < 0.01, "{what}: {a:?} is not in the middle of the top bar");
+                        }
+                        for b in &hits[..i] {
+                            let apart = a.right() <= b.x + 0.5 || b.right() <= a.x + 0.5 || a.bottom() <= b.y + 0.5 || b.bottom() <= a.y + 0.5;
+                            assert!(apart, "{what}: {a:?} lies on {b:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A long list of devices scrolls and stays in the window. A title in it takes no clicks.
+    #[test]
+    fn long_lists_fit() {
+        let mut st = UiState::new(false, true);
+        st.settings = Settings { audio_tracks: 6, ..Default::default() };
+        st.out_devs = (0..30).map(|i| (format!("sink{i}"), format!("Output with a long name, number {i}"))).collect();
+        (st.page, st.section) = (Page::Settings, Section::Audio);
+        for (w, h) in [(880, 560), (1280, 773)] {
+            let mut c = Canvas::new(w, h, 1.0);
+            st.resize(w, h, 1.0);
+            for i in 0..3 {
+                st.menu = Some(OpenMenu { menu: Menu::Track(i), anchor: None, bounds: R::default(), scroll: 0.0, max_scroll: 0.0 });
+                st.draw(&mut c);
+                let m = st.menu.as_mut().expect("the control is on the page");
+                let b = m.bounds;
+                assert!(b.x >= 0.0 && b.y >= 0.0 && b.right() <= w as f32 && b.bottom() <= h as f32, "{b:?} in {w}x{h}");
+                assert!(m.max_scroll > 0.0);
+                assert!(!st.hits.iter().any(|x| x.action == Action::SetTrackDev(i, "sink:sink29".into())));
+                st.menu.as_mut().unwrap().scroll = 9999.0;
+                st.draw(&mut c);
+                let last = st.hits.iter().rfind(|x| matches!(x.action, Action::SetTrackDev(..))).unwrap();
+                assert_eq!(last.action, Action::SetTrackDev(i, "mic:".into()));
+                assert!(last.rect.bottom() <= b.bottom());
+            }
+        }
+    }
+
+    #[test]
+    fn typed_values() {
+        let mut st = UiState::new(false, true);
+        st.settings = Settings::default();
+        for (f, text) in [(Field::Fps, "144 fps"), (Field::Height, "901"), (Field::Quality, "500"), (Field::Scale, "110%"), (Field::LimitGb, "0"), (Field::DiscordMb, "1"), (Field::NameText, "my: clip"), (Field::KeyLength(0), "1:30")] {
+            assert!(st.set_field(f, text).is_ok(), "{f:?}");
+        }
+        let s = &st.settings;
+        assert_eq!((s.fps, s.height, s.quality, s.ui_scale, s.limit_gb, s.discord_mb, s.clip_seconds), (144, 900, 100, 110, 0, 5, 90));
+        assert_eq!(s.name, "my clip {game} {date} {time}");
+        assert!(st.set_field(Field::Fps, "fast").is_err() && st.settings.fps == 144);
+        // The first key replaces the old value, the next ones add to it.
+        st.edit_field(Field::Fps);
+        for k in ["9", "0"] {
+            assert!(st.edit_key(&WKey::Character(k.into())));
+        }
+        assert_eq!(st.editing.as_ref().unwrap().text, "90");
+        assert!(st.edit_key(&WKey::Named(NamedKey::Escape)) && st.editing.is_none() && st.settings.fps == 144);
+    }
 
     #[test]
     fn library_scroll_runs_over_60hz() {
