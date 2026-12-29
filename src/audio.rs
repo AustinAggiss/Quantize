@@ -1,4 +1,4 @@
-//! Multi-track PipeWire audio capture (48 kHz stereo) + 160 kbps AAC-LC encoding.
+//! Multi-track PipeWire audio capture (48 kHz stereo) + 320 kbps AAC-LC encoding.
 //!
 //! Track 1 ("Quantize"): Full mix (game + voice + mic at `mic_volume` 0-200%) for universal playback.
 //! Alternate tracks ("Game", "Voice", "Microphone"): Emitted whenever >=2 individual tracks
@@ -20,7 +20,8 @@ pub const RATE: i64 = 48000;
 /// Samples in one AAC frame.
 pub const FRAME: i64 = 1024;
 pub const AAC_DELAY: i64 = 0;
-pub const AAC_BITRATE: u32 = 160_000;
+/// Below ~256 kbps FFmpeg's AAC encoder cuts the treble (17 kHz at 160 kbps). Silence costs nothing (`SILENT_FRAME`).
+pub const AAC_BITRATE: u32 = 320_000;
 /// One AAC-LC stereo frame that decodes to silence.
 pub const SILENT_FRAME: [u8; 9] = [0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80];
 const SILENT_BEFORE_SKIP: u32 = 4;

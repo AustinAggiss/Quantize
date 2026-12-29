@@ -45,7 +45,7 @@ OcAac *oc_aac_open(uint32_t bitrate) {
     ctx->sample_rate = 48000;
     av_channel_layout_default(&ctx->ch_layout, 2);
     ctx->sample_fmt = AV_SAMPLE_FMT_FLTP;
-    ctx->bit_rate = bitrate > 0 ? (int64_t)bitrate : 160000;
+    ctx->bit_rate = bitrate > 0 ? (int64_t)bitrate : 320000;
     ctx->profile = AV_PROFILE_AAC_LOW;
     ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER; /* raw AAC frames without ADTS */
 
