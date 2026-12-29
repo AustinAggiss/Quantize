@@ -266,6 +266,8 @@ pub struct Settings {
     pub games: Vec<(String, String)>,
     /// Persistent XDG ScreenCast portal restore token (so KDE only prompts once).
     pub restore_token: String,
+    /// UI scale percentage: 0 = Auto (scales cleanly on 1440p/3440x1440/4K), or 100..200.
+    pub ui_scale: u32,
     /// The file is there, but nobody could read it. These are the defaults, and they must not replace it.
     pub unread: bool,
 }
@@ -307,6 +309,7 @@ impl Default for Settings {
             told: String::new(),
             games: vec![],
             restore_token: String::new(),
+            ui_scale: 0,
             unread: false,
         }
     }
@@ -437,6 +440,7 @@ impl Settings {
                 ("log", _) => s.log = flag,
                 ("told", _) => s.told = v.into(),
                 ("restore_token", _) => s.restore_token = v.into(),
+                ("ui_scale", Some(n)) => s.ui_scale = if n == 0 { 0 } else { n.clamp(75, 250) },
                 ("game", _) => s.games.extend(v.split_once('|').filter(|g| !g.0.is_empty() && !g.1.is_empty()).map(|g| (g.0.into(), g.1.into()))),
                 _ => {}
             }
@@ -464,7 +468,7 @@ impl Settings {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         let text = format!(
-            "clip_seconds={}\nfps={}\nheight={}\nquality={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ndesktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\n{}",
+            "clip_seconds={}\nfps={}\nheight={}\nquality={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ndesktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\nui_scale={}\n{}",
             self.clip_seconds,
             self.fps,
             self.height,
@@ -498,6 +502,7 @@ impl Settings {
             self.folders as u32,
             self.discord as u32,
             self.restore_token,
+            self.ui_scale,
             self.games.iter().map(|g| format!("game={}|{}\n", g.0, g.1)).collect::<String>()
         );
         write_whole(&Self::path(), &text)
@@ -518,6 +523,7 @@ impl Settings {
         (a.name, a.date, a.folders, a.corner) = (new.name.clone(), new.date, new.folders, new.corner);
         (a.discord, a.discord_mb, a.screen, a.games) = (new.discord, new.discord_mb, new.screen.clone(), new.games.clone());
         a.restore_token = new.restore_token.clone();
+        a.ui_scale = new.ui_scale;
         // The buffer depends only on the longest clip.
         let same = a.longest() == new.longest();
         a.set_keys(new.keys());

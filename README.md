@@ -1,6 +1,10 @@
-# Quantize
+<p align="center">
+  <img src="assets/logo.png" alt="Quantize Logo" width="140" />
+</p>
 
-Native Linux port of [OpenClip](https://github.com/m0r1s/openclip) (v0.3.0) for **Arch Linux / CachyOS with KDE Plasma 6 (Wayland + X11 fallback)** — a single lightweight Rust binary with multi-process RAM isolation, zero-copy GPU capture/convert/encode, multi-track PipeWire audio, crash-resilient continuous recording, and a lossless Smart-Cut clip editor.
+<h1 align="center">Quantize</h1>
+
+Native Linux port of [OpenClip](https://github.com/m0r1s/openclip) (v0.3.0) for **Arch Linux / CachyOS with KDE Plasma 6 (Wayland + X11 fallback)** — a single lightweight Rust binary with multi-process RAM isolation, zero-copy GPU capture/convert/encode, multi-track PipeWire audio, crash-resilient continuous recording, adaptive UI scaling for ultrawide/4K monitors (`3440×1440`, `4K`, `Auto / 100%–200%` + `Ctrl+/Ctrl-/Ctrl+0`), and a lossless Smart-Cut clip editor.
 
 ## Download & Run (AppImage)
 Grab the latest `Quantize-0.3.0-x86_64.AppImage` from **Releases**:

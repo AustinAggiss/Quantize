@@ -26,13 +26,37 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Icon, Window, WindowId};
+
+static LOGO_PNG: &[u8] = include_bytes!("../assets/logo-64.png");
 
 pub const LENGTHS: [(u32, &str); 6] = [(15, "15 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min"), (600, "10 min")];
 const RATES: [(u32, &str); 3] = [(30, "30"), (60, "60"), (120, "120")];
 const SORTS: [(u32, &str); 5] = [(0, "Newest"), (1, "Oldest"), (2, "Longest"), (3, "Largest"), (4, "Name")];
 const HEIGHTS: [(u32, &str); 4] = [(0, "Screen"), (1440, "1440p"), (1080, "1080p"), (720, "720p")];
+const UI_SCALES: [(u32, &str); 6] = [(0, "Auto"), (100, "100%"), (125, "125%"), (150, "150%"), (175, "175%"), (200, "200%")];
 const STRIP: usize = 12;
+
+fn decode_logo() -> Option<Img> {
+    let dec = png::Decoder::new(std::io::Cursor::new(LOGO_PNG));
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(info.buffer_size());
+    Some(Img { w: info.width, h: info.height, px: buf })
+}
+
+fn auto_scale_for(os_scale: f32, mon_w: u32, mon_h: u32) -> f32 {
+    if os_scale > 1.05 {
+        1.0
+    } else if mon_w >= 3800 || mon_h >= 2100 {
+        1.5
+    } else if mon_w >= 3200 || mon_h >= 1400 {
+        1.25
+    } else {
+        1.0
+    }
+}
 
 const WIN: (f32, f32) = (1280.0, 773.0);
 const MIN: (f32, f32) = (1120.0, 683.0);
@@ -146,6 +170,8 @@ enum Action {
     CutSaveNew,
     CutOverwrite,
     // Settings
+    SetUiScale(u32),
+    StartDaemon,
     Preset(u32),
     SetFps(u32),
     FpsSlider,
@@ -192,6 +218,8 @@ enum Action {
 struct Hit {
     rect: R,
     action: Action,
+    cursor: CursorIcon,
+    tip: Option<&'static str>,
 }
 
 enum WorkerMsg {
@@ -199,6 +227,8 @@ enum WorkerMsg {
     Strip(PathBuf, Vec<Option<Img>>, Vec<f32>),
     ExportDone(Result<String, String>, Option<PathBuf>),
     UpdateState(update::State),
+    DaemonStatus(isize, u32, u32, u32, Option<String>),
+    Devices(Vec<screens::Screen>, Vec<(String, String)>, Vec<(String, String)>),
 }
 
 struct UndoEntry {
@@ -220,7 +250,13 @@ struct Snip {
 struct UiState {
     w: f32,
     h: f32,
+    phys_w: u32,
+    phys_h: u32,
+    os_scale: f32,
+    mon_size: (u32, u32),
     scale: f32,
+    scale_dirty: bool,
+    logo: Option<Img>,
     page: Page,
     settings: Settings,
     autostart: bool,
@@ -247,6 +283,7 @@ struct UiState {
     film_ms: u32,
     stats_text: String,
     last_ipc: Instant,
+    ipc_busy: bool,
 
     // Player & Editor
     player: Option<Player>,
@@ -281,6 +318,8 @@ struct UiState {
     mouse: (f32, f32),
     mods: ModifiersState,
     hits: Vec<Hit>,
+    pressed: Option<(R, Action)>,
+    cursor: CursorIcon,
     mo: Motion,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
@@ -299,7 +338,13 @@ impl UiState {
         let mut st = UiState {
             w: WIN.0,
             h: WIN.1,
+            phys_w: WIN.0 as u32,
+            phys_h: WIN.1 as u32,
+            os_scale: 1.0,
+            mon_size: (1920, 1080),
             scale: 1.0,
+            scale_dirty: false,
+            logo: decode_logo(),
             page: Page::Library,
             settings: s,
             autostart: autostart_is_on(),
@@ -322,6 +367,7 @@ impl UiState {
             film_ms: 0,
             stats_text: String::new(),
             last_ipc: Instant::now() - Duration::from_secs(10),
+            ipc_busy: false,
             player: None,
             trim_a: 0.0,
             trim_b: 1.0,
@@ -332,9 +378,9 @@ impl UiState {
             fullscreen: false,
             dragging: None,
             drag_bar: R::default(),
-            screens: screens::list(),
-            out_devs: crate::audio::devices(false),
-            mic_devs: crate::audio::devices(true),
+            screens: vec![],
+            out_devs: vec![],
+            mic_devs: vec![],
             listening_key: None,
             add_game_open: false,
             running_apps: vec![],
@@ -342,12 +388,14 @@ impl UiState {
             dust: None,
             undo: None,
             snip: None,
-            banner: updated.then(|| (format!("Updated to OpenClip {}", update::VERSION), Instant::now(), false)),
+            banner: updated.then(|| (format!("Updated to Quantize {}", update::VERSION), Instant::now(), false)),
             exporting: None,
             update_state: update::State::Unknown,
             mouse: (-1.0, -1.0),
             mods: ModifiersState::empty(),
             hits: vec![],
+            pressed: None,
+            cursor: CursorIcon::Default,
             mo: Motion::new(still),
             tx,
             rx,
@@ -355,7 +403,27 @@ impl UiState {
         };
         st.rescan();
         st.poll_daemon();
+        st.refresh_devices_async();
         st
+    }
+
+    fn effective_scale(&self) -> f32 {
+        let user_mult = if self.settings.ui_scale == 0 {
+            auto_scale_for(self.os_scale, self.mon_size.0, self.mon_size.1)
+        } else {
+            self.settings.ui_scale as f32 / 100.0
+        };
+        (self.os_scale * user_mult).clamp(0.75, 3.0)
+    }
+
+    fn refresh_devices_async(&self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let sc = screens::list();
+            let od = crate::audio::devices(false);
+            let md = crate::audio::devices(true);
+            let _ = tx.send(WorkerMsg::Devices(sc, od, md));
+        });
     }
 
     fn rescan(&mut self) {
@@ -409,7 +477,9 @@ impl UiState {
 
     fn save_settings(&mut self) {
         let _ = self.settings.save();
-        let _ = app::ipc_send("RELOAD");
+        std::thread::spawn(|| {
+            let _ = app::ipc_send("RELOAD");
+        });
     }
 
     fn save_favorites(&self) {
@@ -422,15 +492,40 @@ impl UiState {
     }
 
     fn poll_daemon(&mut self) {
-        let (st, filled, sz, film, _, _) = app::ipc_status();
-        self.daemon_state = st;
-        self.filled_ms = filled;
-        self.size_kb = sz;
-        self.film_ms = film;
-        if self.page == Page::Values {
-            self.stats_text = app::ipc_stats();
+        if self.ipc_busy {
+            return;
         }
+        self.ipc_busy = true;
         self.last_ipc = Instant::now();
+        let want_stats = self.page == Page::Values;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let (st, filled, sz, film, _, _) = app::ipc_status();
+            let stats = want_stats.then(app::ipc_stats);
+            let _ = tx.send(WorkerMsg::DaemonStatus(st, filled, sz, film, stats));
+        });
+    }
+
+    fn send_daemon_cmd(&mut self, cmd: &'static str) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = app::ipc_send(cmd);
+            let (st, filled, sz, film, _, _) = app::ipc_status();
+            let _ = tx.send(WorkerMsg::DaemonStatus(st, filled, sz, film, None));
+        });
+    }
+
+    fn start_daemon_bg(&mut self) {
+        if let Ok(exe) = app::exe() {
+            let _ = std::process::Command::new(exe).spawn();
+            self.notify("Starting Quantize background recorder...", false);
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(600));
+                let (st, filled, sz, film, _, _) = app::ipc_status();
+                let _ = tx.send(WorkerMsg::DaemonStatus(st, filled, sz, film, None));
+            });
+        }
     }
 
     fn request_thumb(&mut self, path: &Path) {
@@ -518,6 +613,21 @@ impl UiState {
                 }
                 WorkerMsg::UpdateState(st) => {
                     self.update_state = st;
+                }
+                WorkerMsg::DaemonStatus(st, filled, sz, film, stats) => {
+                    self.ipc_busy = false;
+                    self.daemon_state = st;
+                    self.filled_ms = filled;
+                    self.size_kb = sz;
+                    self.film_ms = film;
+                    if let Some(s) = stats {
+                        self.stats_text = s;
+                    }
+                }
+                WorkerMsg::Devices(sc, od, md) => {
+                    self.screens = sc;
+                    self.out_devs = od;
+                    self.mic_devs = md;
                 }
             }
         }
@@ -624,24 +734,38 @@ impl UiState {
                 }
                 self.page = p;
                 if p == Page::Values {
-                    self.stats_text = app::ipc_stats();
+                    self.poll_daemon();
                 } else if p == Page::Settings {
-                    self.screens = screens::list();
-                    self.out_devs = crate::audio::devices(false);
-                    self.mic_devs = crate::audio::devices(true);
+                    self.refresh_devices_async();
                 }
             }
+            Action::StartDaemon => self.start_daemon_bg(),
+            Action::SetUiScale(pct) => {
+                self.settings.ui_scale = pct;
+                self.scale_dirty = true;
+                self.save_settings();
+            }
             Action::SaveClip => {
-                let _ = app::ipc_send("SAVE");
-                self.notify("Saving clip...", false);
+                if self.daemon_state == 0 {
+                    self.start_daemon_bg();
+                } else {
+                    self.send_daemon_cmd("SAVE");
+                    self.notify("Saving replay clip...", false);
+                }
             }
             Action::ToggleRecord => {
-                let _ = app::ipc_send("RECORD");
-                self.poll_daemon();
+                if self.daemon_state == 0 {
+                    self.start_daemon_bg();
+                } else {
+                    self.send_daemon_cmd("RECORD");
+                }
             }
             Action::TogglePause => {
-                let _ = app::ipc_send("PAUSE");
-                self.poll_daemon();
+                if self.daemon_state == 0 {
+                    self.start_daemon_bg();
+                } else {
+                    self.send_daemon_cmd("PAUSE");
+                }
             }
             Action::ToggleFavFilter => self.fav_only = !self.fav_only,
             Action::CycleSort => {
@@ -963,46 +1087,106 @@ impl UiState {
     // ---------------------------------------------------------------- Drawing
 
     fn hit(&mut self, rect: R, action: Action) -> bool {
+        let cursor = match action {
+            Action::SeekBar
+            | Action::DragTrimA
+            | Action::DragTrimB
+            | Action::QualitySlider
+            | Action::MicVolSlider
+            | Action::FpsSlider
+            | Action::KeyLengthSlider(_) => CursorIcon::EwResize,
+            Action::DragGain => CursorIcon::NsResize,
+            Action::SearchBox | Action::KeyLengthEdit(_) => CursorIcon::Text,
+            _ => CursorIcon::Pointer,
+        };
+        self.hit_ex(rect, action, cursor, None)
+    }
+
+    fn hit_ex(&mut self, rect: R, action: Action, cursor: CursorIcon, tip: Option<&'static str>) -> bool {
         let hov = rect.has(self.mouse.0, self.mouse.1);
-        self.hits.push(Hit { rect, action });
+        self.hits.push(Hit { rect, action, cursor, tip });
         hov
     }
 
+    fn is_pressed(&self, b: R) -> bool {
+        self.pressed.as_ref().is_some_and(|(pr, _)| (pr.x - b.x).abs() < 1.0 && (pr.y - b.y).abs() < 1.0 && (pr.w - b.w).abs() < 1.0)
+    }
+
     fn btn(&mut self, c: &mut Canvas, b: R, label: &str, icon: Option<&str>, active: bool, primary: bool, act: Action) {
-        let hov = self.hit(b, act);
-        let h = self.mo.on(("btn", b.x as i32, b.y as i32, label), hov, 28.0);
+        self.btn_tip(c, b, label, icon, active, primary, act, None);
+    }
+
+    fn btn_tip(&mut self, c: &mut Canvas, b: R, label: &str, icon: Option<&str>, active: bool, primary: bool, act: Action, tip: Option<&'static str>) {
+        let hov = self.hit_ex(b, act, CursorIcon::Pointer, tip);
+        let down = self.is_pressed(b) && hov;
+        let h = self.mo.on(("btn", b.x as i32, b.y as i32, label), hov, 14.0);
+        let db = if down { r(b.x, b.y + 1.0, b.w, b.h) } else { b };
         if primary {
-            c.fill(b, 8.0, mix(WHITE, C(0xe2e2e2, 1.0), h));
+            let bg = if down { C(0xd0d0d0, 1.0) } else { mix(WHITE, C(0xeaeaea, 1.0), h) };
+            c.fill(db, 8.0, bg);
+            if h > 0.05 && !down {
+                c.ring(db.grow(0.5), 8.5, wa(0.28 * h), 1.0);
+            }
             let tc = INK;
             if let Some(ic) = icon {
-                c.icon(ic, r(b.x + 8.0, b.y, 18.0, b.h), 15.0, tc);
-                c.text(label, r(b.x + 28.0, b.y, b.w - 34.0, b.h), 13.0, true, Al::L, tc);
+                c.icon(ic, r(db.x + 8.0, db.y, 18.0, db.h), 15.0, tc);
+                c.text(label, r(db.x + 28.0, db.y, db.w - 34.0, db.h), 13.0, true, Al::L, tc);
             } else {
-                c.text(label, b, 13.0, true, Al::C, tc);
+                c.text(label, db, 13.0, true, Al::C, tc);
             }
         } else {
-            let bg = if active { C(0x282828, 1.0) } else { mix(C(0x161616, 1.0), C(HOVER, 1.0), h) };
-            c.fill(b, 8.0, bg);
-            c.ring(b.grow(-0.5), 7.5, if active { wa(0.28) } else { wa(0.10 + 0.08 * h) }, 1.0);
-            let tc = if active { WHITE } else { TEXT };
+            let bg = if down {
+                C(0x2d2d2d, 1.0)
+            } else if active {
+                mix(C(0x282828, 1.0), C(0x323232, 1.0), h)
+            } else {
+                mix(C(0x161616, 1.0), C(0x242424, 1.0), h)
+            };
+            c.fill(db, 8.0, bg);
+            let border = if down {
+                wa(0.40)
+            } else if active {
+                wa(0.32 + 0.10 * h)
+            } else {
+                wa(0.11 + 0.18 * h)
+            };
+            c.ring(db.grow(-0.5), 7.5, border, 1.0);
+            let tc = if active || h > 0.5 { WHITE } else { TEXT };
             if let Some(ic) = icon {
                 if label.is_empty() {
-                    c.icon(ic, b, 16.0, tc);
+                    c.icon(ic, db, 16.0, tc);
                 } else {
-                    c.icon(ic, r(b.x + 8.0, b.y, 18.0, b.h), 15.0, tc);
-                    c.text(label, r(b.x + 28.0, b.y, b.w - 34.0, b.h), 12.5, active, Al::L, tc);
+                    c.icon(ic, r(db.x + 8.0, db.y, 18.0, db.h), 15.0, tc);
+                    c.text(label, r(db.x + 28.0, db.y, db.w - 34.0, db.h), 12.5, active, Al::L, tc);
                 }
             } else {
-                c.text(label, b, 12.5, active, Al::C, tc);
+                c.text(label, db, 12.5, active, Al::C, tc);
             }
         }
     }
 
+    fn slider(&mut self, c: &mut Canvas, bar: R, frac: f32, act: Action, tip: Option<&'static str>) {
+        let hit_r = r(bar.x - 6.0, bar.y - 6.0, bar.w + 12.0, bar.h + 12.0);
+        let dragging_this = self.dragging.as_ref() == Some(&act);
+        let hov = self.hit_ex(hit_r, act, CursorIcon::EwResize, tip) || dragging_this;
+        let h = self.mo.on(("sld", bar.x as i32, bar.y as i32), hov, 14.0);
+        let cy = bar.y + bar.h * 0.5;
+        let f = frac.clamp(0.0, 1.0);
+        c.fill(r(bar.x, cy - 2.5, bar.w, 5.0), 2.5, mix(C(0x2a2a2a, 1.0), C(0x363636, 1.0), h));
+        c.fill(r(bar.x, cy - 2.5, bar.w * f, 5.0), 2.5, WHITE);
+        let tx = bar.x + bar.w * f;
+        if h > 0.05 {
+            c.circle(tx, cy, 10.0 + 2.0 * h, wa(0.16 * h));
+        }
+        c.circle(tx, cy, 6.0 + 1.5 * h, WHITE);
+    }
+
     fn toggle(&mut self, c: &mut Canvas, b: R, on: bool, act: Action) {
-        let _hov = self.hit(b, act);
-        let k = self.mo.on(("tog", b.x as i32, b.y as i32), on, 40.0);
-        c.fill(b, b.h * 0.5, mix(C(0x222222, 1.0), WHITE, k));
-        c.ring(b.grow(-0.5), b.h * 0.5, wa(0.14), 1.0);
+        let hov = self.hit_ex(b.grow(3.0), act, CursorIcon::Pointer, None);
+        let h = self.mo.on(("togh", b.x as i32, b.y as i32), hov, 14.0);
+        let k = self.mo.on(("tog", b.x as i32, b.y as i32), on, 24.0);
+        c.fill(b, b.h * 0.5, mix(mix(C(0x222222, 1.0), C(0x2d2d2d, 1.0), h), WHITE, k));
+        c.ring(b.grow(-0.5), b.h * 0.5, wa(0.16 + 0.16 * h), 1.0);
         let rad = b.h * 0.5 - 3.0;
         let cx = b.x + 3.0 + rad + k * (b.w - b.h);
         c.circle(cx, b.y + b.h * 0.5, rad, mix(SUB, INK, k));
@@ -1097,26 +1281,56 @@ impl UiState {
             self.btn(c, r(dlg.right() - 210.0, dlg.bottom() - 52.0, 90.0, 34.0), "Cancel", None, false, false, Action::CancelDelete);
             self.btn(c, r(dlg.right() - 110.0, dlg.bottom() - 52.0, 90.0, 34.0), "Delete", Some(icons::TRASH), false, true, Action::ConfirmDelete);
         }
+
+        // Update active hover cursor + render floating tooltip for hovered controls
+        let (mx, my) = self.mouse;
+        if let Some(hit) = self.hits.iter().rev().find(|h| h.rect.has(mx, my)) {
+            self.cursor = hit.cursor;
+            if self.dragging.is_none() && self.confirm_delete.is_none() {
+                if let Some(tip) = hit.tip {
+                    let tw = (c.measure(tip, 11.5, false) + 18.0).min(320.0);
+                    let th = 24.0;
+                    let tx = (hit.rect.x + (hit.rect.w - tw) * 0.5).clamp(10.0, (self.w - tw - 10.0).max(10.0));
+                    let ty = if hit.rect.bottom() + th + 10.0 < self.h {
+                        hit.rect.bottom() + 6.0
+                    } else {
+                        (hit.rect.y - th - 6.0).max(6.0)
+                    };
+                    let tr = r(tx, ty, tw, th);
+                    c.shadow(tr, 6.0, 8.0, 0.55);
+                    c.fill(tr, 6.0, C(0x1f1f1f, 0.98));
+                    c.ring(tr.grow(-0.5), 5.5, wa(0.22), 1.0);
+                    c.text(tip, tr, 11.5, false, Al::C, TEXT);
+                }
+            }
+        } else {
+            self.cursor = CursorIcon::Default;
+        }
     }
 
     fn draw_titlebar(&mut self, c: &mut Canvas) {
-        // Brand mark + title
-        c.circle(26.0, 24.0, 6.5, if self.daemon_state == 2 { WHITE } else { DIM });
-        c.text("OpenClip", r(40.0, 11.0, 110.0, 26.0), 15.5, true, Al::L, TEXT);
+        // Quantize clapperboard logo + brand title
+        if let Some(ref logo) = self.logo {
+            c.image(logo, r(14.0, 9.0, 26.0, 26.0), 4.0);
+        } else {
+            c.circle(26.0, 22.0, 6.5, if self.daemon_state == 2 { WHITE } else { DIM });
+        }
+        c.text("Quantize", r(46.0, 10.0, 102.0, 26.0), 15.5, true, Al::L, TEXT);
 
         // Navigation tabs (Library, Editor, Settings)
         let nav_x = 148.0;
-        self.btn(c, r(nav_x, 9.0, 94.0, 28.0), "Library", Some(icons::MOVIE), matches!(self.page, Page::Library | Page::Viewer), false, Action::Page(Page::Library));
+        self.btn_tip(c, r(nav_x, 8.0, 94.0, 30.0), "Library", Some(icons::MOVIE), matches!(self.page, Page::Library | Page::Viewer), false, Action::Page(Page::Library), Some("Clip library (Ctrl+1)"));
         if self.player.is_some() {
-            self.btn(c, r(nav_x + 102.0, 9.0, 86.0, 28.0), "Editor", Some(icons::SCISSORS), self.page == Page::Editor, false, Action::Page(Page::Editor));
+            self.btn_tip(c, r(nav_x + 102.0, 8.0, 86.0, 30.0), "Editor", Some(icons::SCISSORS), self.page == Page::Editor, false, Action::Page(Page::Editor), Some("Clip editor (Ctrl+2)"));
         }
         let set_x = if self.player.is_some() { nav_x + 196.0 } else { nav_x + 102.0 };
-        self.btn(c, r(set_x, 9.0, 98.0, 28.0), "Settings", Some(icons::SETTINGS), matches!(self.page, Page::Settings | Page::Values), false, Action::Page(Page::Settings));
+        self.btn_tip(c, r(set_x, 8.0, 98.0, 30.0), "Settings", Some(icons::SETTINGS), matches!(self.page, Page::Settings | Page::Values), false, Action::Page(Page::Settings), Some("Settings & UI scale (Ctrl+3)"));
 
-        // Animated morphing status Pill on the right
+        // Animated morphing status Pill on the right (clickable to start daemon when off)
         let filming = self.film_ms > 0;
         let on = self.daemon_state == 2;
         let paused = self.daemon_state == PAUSED;
+        let off = self.daemon_state == 0;
         let pill_txt = if filming {
             format!("REC {}", clock((self.film_ms / 1000) as f64))
         } else if on {
@@ -1126,22 +1340,34 @@ impl UiState {
         } else if self.daemon_state == 3 {
             "No picture".into()
         } else {
-            "Daemon off".into()
+            "Replay off · Start".into()
         };
-        let pw_target = (c.measure(&pill_txt, 12.5, true) + 42.0).max(106.0);
-        let pw = self.mo.px("pill_w", pw_target, 35.0);
-        let px = self.w - pw - 220.0;
-        let pill = r(px, 9.0, pw, 28.0);
-        c.fill(pill, 14.0, if filming { C(0x3a1413, 1.0) } else { C(0x161616, 1.0) });
-        c.ring(pill.grow(-0.5), 13.5, if filming { C(RED.0, 0.55) } else { wa(0.14) }, 1.0);
-        c.circle(pill.x + 14.0, pill.y + 14.0, 4.0, if filming { RED } else if on { WHITE } else { DIM });
+        let pw_target = (c.measure(&pill_txt, 12.5, true) + 42.0).max(108.0);
+        let pw = self.mo.px("pill_w", pw_target, 22.0);
+        let px = self.w - pw - 224.0;
+        let pill = r(px, 8.0, pw, 30.0);
+        let pill_hov = if off {
+            self.hit_ex(pill, Action::StartDaemon, CursorIcon::Pointer, Some("Click to start background replay daemon"))
+        } else {
+            self.hit_ex(pill, Action::Page(Page::Values), CursorIcon::Pointer, Some("View live encoder & capture telemetry"))
+        };
+        let pill_bg = if filming {
+            C(0x3a1413, 1.0)
+        } else if pill_hov {
+            C(0x222222, 1.0)
+        } else {
+            C(0x161616, 1.0)
+        };
+        c.fill(pill, 15.0, pill_bg);
+        c.ring(pill.grow(-0.5), 14.5, if filming { C(RED.0, 0.55) } else if pill_hov { wa(0.28) } else { wa(0.14) }, 1.0);
+        c.circle(pill.x + 14.0, pill.y + 15.0, 4.0, if filming { RED } else if on { C(0x40d87a, 1.0) } else if paused { C(0xf5b942, 1.0) } else { DIM });
         c.text(&pill_txt, r(pill.x + 24.0, pill.y, pill.w - 30.0, pill.h), 12.5, true, Al::L, if filming { RED } else { TEXT });
 
         // Quick action buttons: Save Clip, Record, Pause
-        let rx = self.w - 210.0;
-        self.btn(c, r(rx, 9.0, 96.0, 28.0), "Save clip", Some(icons::MOVIE), false, on, Action::SaveClip);
-        self.btn(c, r(rx + 102.0, 9.0, 44.0, 28.0), "", Some(if filming { icons::PLAYER_STOP } else { icons::PLAYER_RECORD }), filming, false, Action::ToggleRecord);
-        self.btn(c, r(rx + 152.0, 9.0, 44.0, 28.0), "", Some(if paused { icons::PLAYER_PLAY } else { icons::PLAYER_PAUSE }), paused, false, Action::TogglePause);
+        let rx = self.w - 214.0;
+        self.btn_tip(c, r(rx, 8.0, 98.0, 30.0), "Save clip", Some(icons::MOVIE), false, on, Action::SaveClip, Some("Save instant replay clip"));
+        self.btn_tip(c, r(rx + 104.0, 8.0, 46.0, 30.0), "", Some(if filming { icons::PLAYER_STOP } else { icons::PLAYER_RECORD }), filming, false, Action::ToggleRecord, Some(if filming { "Stop continuous recording" } else { "Start continuous recording" }));
+        self.btn_tip(c, r(rx + 156.0, 8.0, 46.0, 30.0), "", Some(if paused { icons::PLAYER_PLAY } else { icons::PLAYER_PAUSE }), paused, false, Action::TogglePause, Some(if paused { "Resume replay buffer" } else { "Pause replay buffer" }));
     }
 
     fn draw_library(&mut self, c: &mut Canvas, area: R) {
@@ -1330,35 +1556,35 @@ impl UiState {
         // Controls row
         let cy = bar_y + 22.0;
         let mut x = area.x + 20.0;
-        self.btn(c, r(x, cy, 36.0, 34.0), "", Some(icons::ARROW_LEFT), false, false, Action::Page(Page::Library));
+        self.btn_tip(c, r(x, cy, 36.0, 34.0), "", Some(icons::ARROW_LEFT), false, false, Action::Page(Page::Library), Some("Back to Library (Esc)"));
         x += 44.0;
-        self.btn(c, r(x, cy, 38.0, 34.0), "", Some(if playing { icons::PLAYER_PAUSE_FILLED } else { icons::PLAYER_PLAY_FILLED }), false, true, Action::PlayPause);
+        self.btn_tip(c, r(x, cy, 38.0, 34.0), "", Some(if playing { icons::PLAYER_PAUSE_FILLED } else { icons::PLAYER_PLAY_FILLED }), false, true, Action::PlayPause, Some("Play / Pause (Space)"));
         x += 46.0;
-        self.btn(c, r(x, cy, 34.0, 34.0), "", Some(icons::PLAYER_SKIP_BACK_FILLED), false, false, Action::PrevClip);
+        self.btn_tip(c, r(x, cy, 34.0, 34.0), "", Some(icons::PLAYER_SKIP_BACK_FILLED), false, false, Action::PrevClip, Some("Previous clip (Up)"));
         x += 40.0;
-        self.btn(c, r(x, cy, 34.0, 34.0), "", Some(icons::PLAYER_SKIP_FORWARD_FILLED), false, false, Action::NextClip);
+        self.btn_tip(c, r(x, cy, 34.0, 34.0), "", Some(icons::PLAYER_SKIP_FORWARD_FILLED), false, false, Action::NextClip, Some("Next clip (Down)"));
         x += 44.0;
-        self.btn(c, r(x, cy, 34.0, 34.0), "", Some(if muted || vol < 0.01 { icons::VOLUME_OFF } else { icons::VOLUME }), muted, false, Action::ToggleMute);
+        self.btn_tip(c, r(x, cy, 34.0, 34.0), "", Some(if muted || vol < 0.01 { icons::VOLUME_OFF } else { icons::VOLUME }), muted, false, Action::ToggleMute, Some("Mute / Unmute"));
         x += 42.0;
         c.text(&format!("{} / {}", clock(pos), clock(dur)), r(x, cy, 120.0, 34.0), 12.5, false, Al::L, SUB);
 
         // Right-side actions: Favorite, Copy, Discord, Reveal, Edit (E), Delete, Fullscreen (F)
         let mut rx = area.right() - 20.0;
         rx -= 36.0;
-        self.btn(c, r(rx, cy, 36.0, 34.0), "", Some(if self.fullscreen { icons::MINIMIZE } else { icons::MAXIMIZE }), self.fullscreen, false, Action::ToggleFullscreen);
+        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(if self.fullscreen { icons::MINIMIZE } else { icons::MAXIMIZE }), self.fullscreen, false, Action::ToggleFullscreen, Some("Toggle fullscreen (F)"));
         rx -= 92.0;
-        self.btn(c, r(rx, cy, 86.0, 34.0), "Edit (E)", Some(icons::SCISSORS), false, true, Action::EditClip(path.clone()));
+        self.btn_tip(c, r(rx, cy, 86.0, 34.0), "Edit (E)", Some(icons::SCISSORS), false, true, Action::EditClip(path.clone()), Some("Trim & mix audio in Editor"));
         rx -= 136.0;
-        self.btn(c, r(rx, cy, 130.0, 34.0), "Copy for Discord", Some(icons::BRAND_DISCORD), false, false, Action::ShareDiscord(path.clone()));
+        self.btn_tip(c, r(rx, cy, 130.0, 34.0), "Copy for Discord", Some(icons::BRAND_DISCORD), false, false, Action::ShareDiscord(path.clone()), Some("Compress & copy clip for Discord"));
         rx -= 42.0;
-        self.btn(c, r(rx, cy, 36.0, 34.0), "", Some(icons::COPY), false, false, Action::CopyClip(path.clone()));
+        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::COPY), false, false, Action::CopyClip(path.clone()), Some("Copy clip file to clipboard"));
         rx -= 42.0;
-        self.btn(c, r(rx, cy, 36.0, 34.0), "", Some(icons::FOLDER), false, false, Action::RevealClip(path.clone()));
+        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::FOLDER), false, false, Action::RevealClip(path.clone()), Some("Show clip in file manager"));
         rx -= 42.0;
         let is_fav = self.favorites.contains(&path);
-        self.btn(c, r(rx, cy, 36.0, 34.0), "", Some(icons::STAR), is_fav, false, Action::ToggleFav(path.clone()));
+        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::STAR), is_fav, false, Action::ToggleFav(path.clone()), Some("Toggle favorite"));
         rx -= 42.0;
-        self.btn(c, r(rx, cy, 36.0, 34.0), "", Some(icons::TRASH), false, false, Action::DeleteClips(vec![path]));
+        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::TRASH), false, false, Action::DeleteClips(vec![path]), Some("Move clip to Trash (Del)"));
     }
 
     fn draw_editor(&mut self, c: &mut Canvas, area: R) {
@@ -1407,9 +1633,9 @@ impl UiState {
         // Editor toolbar row
         let ty = vid.bottom() + 12.0;
         let mut x = ex;
-        self.btn(c, r(x, ty, 34.0, 32.0), "", Some(if self.settings.column { icons::LAYOUT_SIDEBAR_LEFT_COLLAPSE } else { icons::LAYOUT_SIDEBAR_LEFT_EXPAND }), false, false, Action::ToggleSidebar);
+        self.btn_tip(c, r(x, ty, 34.0, 32.0), "", Some(if self.settings.column { icons::LAYOUT_SIDEBAR_LEFT_COLLAPSE } else { icons::LAYOUT_SIDEBAR_LEFT_EXPAND }), false, false, Action::ToggleSidebar, Some("Toggle clip sidebar"));
         x += 42.0;
-        self.btn(c, r(x, ty, 36.0, 32.0), "", Some(if playing { icons::PLAYER_PAUSE_FILLED } else { icons::PLAYER_PLAY_FILLED }), false, true, Action::PlayPause);
+        self.btn_tip(c, r(x, ty, 36.0, 32.0), "", Some(if playing { icons::PLAYER_PAUSE_FILLED } else { icons::PLAYER_PLAY_FILLED }), false, true, Action::PlayPause, Some("Play / Pause (Space)"));
         x += 44.0;
         c.text(
             &format!("{}  ({} – {}, {:.1}s)", clock(pos), clock(self.trim_a), clock(self.trim_b), (self.trim_b - self.trim_a).max(0.0)),
@@ -1520,7 +1746,7 @@ impl UiState {
     fn draw_settings(&mut self, c: &mut Canvas, area: R) {
         c.set_clip(Some(area));
         let pad = 28.0;
-        let col_w = (area.w - 2.0 * pad).min(780.0);
+        let col_w = (area.w - 2.0 * pad).min(860.0);
         let x0 = area.x + (area.w - col_w) * 0.5;
         let mut y = area.y + 22.0 - self.set_scroll;
 
@@ -1529,15 +1755,29 @@ impl UiState {
             *y += 30.0;
         };
 
+        // 0. Interface & UI Scaling (for large & ultrawide monitors like 3440x1440 / 4K)
+        heading(c, &mut y, "Interface & Display");
+        let eff_pct = (self.effective_scale() * 100.0).round() as u32;
+        c.text(&format!("UI scale ({eff_pct}%)"), r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
+        for (i, &(pct, lbl)) in UI_SCALES.iter().enumerate() {
+            let tip = if pct == 0 {
+                Some("Automatically scales on 1440p / 3440x1440 / 4K displays (Ctrl+0)")
+            } else {
+                Some("Set custom UI scale (Ctrl+ / Ctrl- to adjust anytime)")
+            };
+            self.btn_tip(c, r(x0 + 170.0 + i as f32 * 78.0, y, 70.0, 30.0), lbl, None, self.settings.ui_scale == pct, false, Action::SetUiScale(pct), tip);
+        }
+        y += 46.0;
+
         // 1. Hotkeys & Clip Lengths
         heading(c, &mut y, "Hotkeys & Clip Lengths");
         let keys = self.settings.keys();
         for (i, k) in keys.iter().enumerate() {
-            let row = r(x0, y, col_w, 40.0);
+            let row = r(x0, y, col_w, 42.0);
             c.fill(row, 8.0, C(0x161616, 1.0));
             let listening = self.listening_key == Some(Some(i));
             let klbl = if listening { "Press key or mouse button...".into() } else { k.name() };
-            self.btn(c, r(x0 + 8.0, y + 6.0, 152.0, 28.0), &klbl, Some(icons::KEYBOARD), listening, false, Action::KeyListen(i));
+            self.btn_tip(c, r(x0 + 8.0, y + 6.0, 152.0, 30.0), &klbl, Some(icons::KEYBOARD), listening, false, Action::KeyListen(i), Some("Click then press any keyboard combo or Mouse 3/4/5"));
 
             // Clickable / editable length pill (supports "45", "1:30", "1.5 min")
             let editing_this = self.editing_len.as_ref().is_some_and(|(idx, _)| *idx == i);
@@ -1546,20 +1786,16 @@ impl UiState {
             } else {
                 fmt_len(k.seconds)
             };
-            self.btn(c, r(x0 + 168.0, y + 6.0, 74.0, 28.0), &llbl, None, editing_this, false, Action::KeyLengthEdit(i));
+            self.btn_tip(c, r(x0 + 168.0, y + 6.0, 76.0, 30.0), &llbl, None, editing_this, false, Action::KeyLengthEdit(i), Some("Click to type custom length (e.g. 45, 1:30, 2 min)"));
 
             // Smooth clip-length slider mapped to upstream stops (5s .. 10 min)
-            let sbar = r(x0 + 254.0, y + 13.0, col_w - 306.0, 14.0);
-            let _ = self.hit(sbar, Action::KeyLengthSlider(i));
-            c.fill(r(sbar.x, sbar.y + 5.0, sbar.w, 4.0), 2.0, C(0x2a2a2a, 1.0));
-            let sf = settings::stop_place(k.seconds);
-            c.fill(r(sbar.x, sbar.y + 5.0, sbar.w * sf, 4.0), 2.0, WHITE);
-            c.circle(sbar.x + sbar.w * sf, sbar.y + 7.0, 6.0, WHITE);
+            let sbar = r(x0 + 258.0, y + 14.0, col_w - 314.0, 14.0);
+            self.slider(c, sbar, settings::stop_place(k.seconds), Action::KeyLengthSlider(i), Some("Drag to set clip length (5s – 10 min)"));
 
             if keys.len() > 1 {
-                self.btn(c, r(x0 + col_w - 36.0, y + 6.0, 28.0, 28.0), "", Some(icons::X), false, false, Action::KeyRemove(i));
+                self.btn_tip(c, r(x0 + col_w - 38.0, y + 6.0, 30.0, 30.0), "", Some(icons::X), false, false, Action::KeyRemove(i), Some("Remove hotkey"));
             }
-            y += 46.0;
+            y += 48.0;
         }
         if keys.len() < KEYS {
             self.btn(c, r(x0, y, 140.0, 30.0), "Add another key", Some(icons::PLUS), false, false, Action::KeyAdd);
@@ -1593,30 +1829,24 @@ impl UiState {
         // FPS quick buttons (30/60/120) + custom 10..240 slider
         c.text(&format!("Frame rate: {} fps", self.settings.fps), r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
         for (i, &(f, lbl)) in RATES.iter().enumerate() {
-            self.btn(c, r(x0 + 170.0 + i as f32 * 64.0, y, 56.0, 28.0), lbl, None, self.settings.fps == f, false, Action::SetFps(f));
+            self.btn(c, r(x0 + 170.0 + i as f32 * 64.0, y, 56.0, 30.0), lbl, None, self.settings.fps == f, false, Action::SetFps(f));
         }
-        let fbar = r(x0 + 370.0, y + 7.0, 200.0, 14.0);
-        let _ = self.hit(fbar, Action::FpsSlider);
-        c.fill(r(fbar.x, fbar.y + 5.0, fbar.w, 4.0), 2.0, C(0x2a2a2a, 1.0));
+        let fbar = r(x0 + 372.0, y + 8.0, 240.0, 14.0);
         let ff = (self.settings.fps.clamp(10, 240) as f32 - 10.0) / 230.0;
-        c.fill(r(fbar.x, fbar.y + 5.0, fbar.w * ff, 4.0), 2.0, WHITE);
-        c.circle(fbar.x + fbar.w * ff, fbar.y + 7.0, 6.0, WHITE);
-        y += 38.0;
+        self.slider(c, fbar, ff, Action::FpsSlider, Some("Drag for custom FPS (10 – 240)"));
+        y += 40.0;
 
         c.text("Resolution", r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
         for (i, &(h, lbl)) in HEIGHTS.iter().enumerate() {
-            self.btn(c, r(x0 + 170.0 + i as f32 * 82.0, y, 74.0, 28.0), lbl, None, self.settings.height == h, false, Action::SetHeight(h));
+            self.btn(c, r(x0 + 170.0 + i as f32 * 82.0, y, 74.0, 30.0), lbl, None, self.settings.height == h, false, Action::SetHeight(h));
         }
-        y += 38.0;
+        y += 40.0;
 
         c.text(&format!("Quality: {}", self.settings.quality), r(x0, y, 160.0, 28.0), 13.0, false, Al::L, SUB);
-        let qbar = r(x0 + 170.0, y + 7.0, 260.0, 14.0);
-        let _ = self.hit(qbar, Action::QualitySlider);
-        c.fill(r(qbar.x, qbar.y + 5.0, qbar.w, 4.0), 2.0, C(0x2a2a2a, 1.0));
+        let qbar = r(x0 + 170.0, y + 7.0, 300.0, 14.0);
         let qf = (self.settings.quality as f32 - 1.0) / 99.0;
-        c.fill(r(qbar.x, qbar.y + 5.0, qbar.w * qf, 4.0), 2.0, WHITE);
-        c.circle(qbar.x + qbar.w * qf, qbar.y + 7.0, 6.0, WHITE);
-        y += 42.0;
+        self.slider(c, qbar, qf, Action::QualitySlider, Some("Encoding quality (1 – 100)"));
+        y += 44.0;
 
         // Screen picker & Replay RAM vs Disk
         let scr_lbl = if self.settings.screen.is_empty() {
@@ -1655,12 +1885,9 @@ impl UiState {
         y += 38.0;
 
         c.text(&format!("Microphone volume: {}%", self.settings.mic_volume), r(x0, y, 180.0, 28.0), 13.0, false, Al::L, SUB);
-        let mbar = r(x0 + 170.0, y + 7.0, 260.0, 14.0);
-        let _ = self.hit(mbar, Action::MicVolSlider);
-        c.fill(r(mbar.x, mbar.y + 5.0, mbar.w, 4.0), 2.0, C(0x2a2a2a, 1.0));
+        let mbar = r(x0 + 170.0, y + 7.0, 300.0, 14.0);
         let mf = self.settings.mic_volume as f32 / 200.0;
-        c.fill(r(mbar.x, mbar.y + 5.0, mbar.w * mf, 4.0), 2.0, WHITE);
-        c.circle(mbar.x + mbar.w * mf, mbar.y + 7.0, 6.0, WHITE);
+        self.slider(c, mbar, mf, Action::MicVolSlider, Some("Microphone gain (0% – 200%)"));
         y += 46.0;
 
         // 4. Clips, Folder & Storage Limit
@@ -2017,6 +2244,22 @@ impl UiState {
                 (true, "1") => self.execute(Action::Page(Page::Library), canvas),
                 (true, "2") if self.player.is_some() => self.execute(Action::Page(Page::Editor), canvas),
                 (true, "3") => self.execute(Action::Page(Page::Settings), canvas),
+                (true, "+") | (true, "=") => {
+                    let cur = if self.settings.ui_scale == 0 { (self.effective_scale() / self.os_scale * 100.0).round() as u32 } else { self.settings.ui_scale };
+                    let next = (cur + 25).min(200);
+                    self.execute(Action::SetUiScale(next), canvas);
+                    self.notify(format!("UI scale: {next}%"), false);
+                }
+                (true, "-") => {
+                    let cur = if self.settings.ui_scale == 0 { (self.effective_scale() / self.os_scale * 100.0).round() as u32 } else { self.settings.ui_scale };
+                    let next = cur.saturating_sub(25).max(100);
+                    self.execute(Action::SetUiScale(next), canvas);
+                    self.notify(format!("UI scale: {next}%"), false);
+                }
+                (true, "0") => {
+                    self.execute(Action::SetUiScale(0), canvas);
+                    self.notify("UI scale: Auto", false);
+                }
                 (true, "f") => { self.page = Page::Library; self.search_focus = true; }
                 (true, "z") => self.execute(Action::UndoDelete, canvas),
                 (true, "s") if self.page == Page::Editor => self.execute(Action::CutSaveNew, canvas),
@@ -2075,19 +2318,41 @@ impl ApplicationHandler for UiApp {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
-            .with_title("OpenClip")
-            .with_inner_size(LogicalSize::new(WIN.0, WIN.1))
-            .with_min_inner_size(LogicalSize::new(MIN.0, MIN.1));
+        // Detect primary monitor dimensions so Auto UI scale & initial window size feel right on 3440x1440 / 4K
+        if let Some(mon) = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next()) {
+            let ms = mon.size();
+            self.state.mon_size = (ms.width, ms.height);
+            self.state.os_scale = mon.scale_factor() as f32;
+        }
+        let eff = self.state.effective_scale();
+        let init_w = (WIN.0 * (eff / self.state.os_scale)).min(self.state.mon_size.0 as f32 / self.state.os_scale * 0.86);
+        let init_h = (WIN.1 * (eff / self.state.os_scale)).min(self.state.mon_size.1 as f32 / self.state.os_scale * 0.86);
+
+        let mut attrs = Window::default_attributes()
+            .with_title("Quantize")
+            .with_inner_size(LogicalSize::new(init_w.max(MIN.0), init_h.max(MIN.1)))
+            .with_min_inner_size(LogicalSize::new(880.0, 560.0));
+        if let Some(ref logo) = self.state.logo {
+            if let Ok(ic) = Icon::from_rgba(logo.px.clone(), logo.w, logo.h) {
+                attrs = attrs.with_window_icon(Some(ic));
+            }
+        }
         let win = Arc::new(event_loop.create_window(attrs).expect("create window"));
         let ctx = softbuffer::Context::new(win.clone()).expect("softbuffer context");
         let surf = softbuffer::Surface::new(&ctx, win.clone()).expect("softbuffer surface");
         let sz = win.inner_size();
-        let sc = win.scale_factor() as f32;
+        self.state.os_scale = win.scale_factor() as f32;
+        if let Some(mon) = win.current_monitor() {
+            let ms = mon.size();
+            self.state.mon_size = (ms.width, ms.height);
+        }
+        self.state.phys_w = sz.width.max(1);
+        self.state.phys_h = sz.height.max(1);
+        let sc = self.state.effective_scale();
         self.state.scale = sc;
-        self.state.w = sz.width as f32 / sc;
-        self.state.h = sz.height as f32 / sc;
-        self.canvas.resize(sz.width.max(1), sz.height.max(1), sc);
+        self.state.w = self.state.phys_w as f32 / sc;
+        self.state.h = self.state.phys_h as f32 / sc;
+        self.canvas.resize(self.state.phys_w, self.state.phys_h, sc);
         self.window = Some(win);
         self.surface = Some(surf);
     }
@@ -2104,16 +2369,38 @@ impl ApplicationHandler for UiApp {
             }
             WindowEvent::Resized(sz) => {
                 if let Some(ref w) = self.window {
-                    let sc = w.scale_factor() as f32;
+                    self.state.os_scale = w.scale_factor() as f32;
+                    if let Some(mon) = w.current_monitor() {
+                        let ms = mon.size();
+                        self.state.mon_size = (ms.width, ms.height);
+                    }
+                    self.state.phys_w = sz.width.max(1);
+                    self.state.phys_h = sz.height.max(1);
+                    let sc = self.state.effective_scale();
                     self.state.scale = sc;
-                    self.state.w = sz.width as f32 / sc;
-                    self.state.h = sz.height as f32 / sc;
+                    self.state.w = self.state.phys_w as f32 / sc;
+                    self.state.h = self.state.phys_h as f32 / sc;
                     self.state.mo.snap = true;
-                    self.canvas.resize(sz.width.max(1), sz.height.max(1), sc);
+                    self.canvas.resize(self.state.phys_w, self.state.phys_h, sc);
                     w.request_redraw();
                 }
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.state.os_scale = scale_factor as f32;
+                self.state.scale_dirty = true;
+                if let Some(ref w) = self.window { w.request_redraw(); }
+            }
             WindowEvent::ModifiersChanged(m) => self.state.mods = m.state(),
+            WindowEvent::CursorLeft { .. } => {
+                self.state.mouse = (-1.0, -1.0);
+                if self.state.dragging.is_none() {
+                    self.state.pressed = None;
+                }
+                if let Some(ref w) = self.window {
+                    w.set_cursor(CursorIcon::Default);
+                    w.request_redraw();
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.state.mouse = (position.x as f32 / self.state.scale, position.y as f32 / self.state.scale);
                 if self.state.dragging.is_some() {
@@ -2123,7 +2410,7 @@ impl ApplicationHandler for UiApp {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => -y * 44.0,
+                    MouseScrollDelta::LineDelta(_, y) => -y * 64.0,
                     MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / self.state.scale,
                 };
                 match self.state.page {
@@ -2158,11 +2445,11 @@ impl ApplicationHandler for UiApp {
                     }
                 }
                 if button == MouseButton::Left {
+                    let (mx, my) = self.state.mouse;
                     if state == ElementState::Pressed {
                         self.state.search_focus = false;
                         self.state.editing_len = None;
                         // Check topmost matching hit rect
-                        let (mx, my) = self.state.mouse;
                         let hit = self.state.hits.iter().rev().find(|h| h.rect.has(mx, my)).map(|h| (h.rect, h.action.clone()));
                         if let Some((rect, act)) = hit {
                             if matches!(
@@ -2177,17 +2464,26 @@ impl ApplicationHandler for UiApp {
                                     | Action::KeyLengthSlider(_)
                             ) {
                                 if matches!(act, Action::QualitySlider | Action::MicVolSlider | Action::FpsSlider | Action::KeyLengthSlider(_)) {
-                                    self.state.drag_bar = rect;
+                                    // Convert padded hit rect back to visual bar bounds
+                                    self.state.drag_bar = r(rect.x + 6.0, rect.y + 6.0, (rect.w - 12.0).max(1.0), (rect.h - 12.0).max(1.0));
                                 }
                                 self.state.dragging = Some(act);
                                 self.state.apply_drag(mx, my);
                             } else {
-                                self.state.execute(act, &self.canvas);
+                                // Record pressed button for tactile feedback; trigger on release inside bounds
+                                self.state.pressed = Some((rect, act));
                             }
                         }
-                    } else if let Some(d) = self.state.dragging.take() {
-                        if matches!(d, Action::QualitySlider | Action::MicVolSlider | Action::FpsSlider | Action::KeyLengthSlider(_)) {
-                            self.state.save_settings();
+                    } else {
+                        if let Some(d) = self.state.dragging.take() {
+                            if matches!(d, Action::QualitySlider | Action::MicVolSlider | Action::FpsSlider | Action::KeyLengthSlider(_)) {
+                                self.state.save_settings();
+                            }
+                        } else if let Some((rect, act)) = self.state.pressed.take() {
+                            // Forgiving 6px release margin so fast clicks never miss
+                            if rect.grow(6.0).has(mx, my) {
+                                self.state.execute(act, &self.canvas);
+                            }
                         }
                     }
                     if let Some(ref w) = self.window { w.request_redraw(); }
@@ -2198,8 +2494,20 @@ impl ApplicationHandler for UiApp {
                 if let Some(ref w) = self.window { w.request_redraw(); }
             }
             WindowEvent::RedrawRequested => {
+                if self.state.scale_dirty {
+                    self.state.scale_dirty = false;
+                    let sc = self.state.effective_scale();
+                    self.state.scale = sc;
+                    self.state.w = self.state.phys_w as f32 / sc;
+                    self.state.h = self.state.phys_h as f32 / sc;
+                    self.state.mo.snap = true;
+                    self.canvas.resize(self.state.phys_w, self.state.phys_h, sc);
+                }
                 self.state.draw(&mut self.canvas);
                 self.state.mo.snap = false;
+                if let Some(ref w) = self.window {
+                    w.set_cursor(self.state.cursor);
+                }
                 if let Some(fs) = self.state.need_fullscreen.take() {
                     if let Some(ref w) = self.window {
                         w.set_fullscreen(fs.then_some(Fullscreen::Borderless(None)));
@@ -2222,22 +2530,25 @@ impl ApplicationHandler for UiApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let mut redraw = self.state.poll_worker();
-        if self.state.last_ipc.elapsed() >= Duration::from_millis(500) {
+        if self.state.last_ipc.elapsed() >= Duration::from_millis(750) {
             self.state.poll_daemon();
-            redraw = true;
         }
         if let Some(ref mut pl) = self.state.player {
             if pl.tick() {
                 redraw = true;
             }
         }
-        if self.state.mo.busy || self.state.dust.is_some() || self.state.snip.is_some() {
+        if self.state.mo.busy || self.state.dust.is_some() || self.state.snip.is_some() || self.state.scale_dirty {
             redraw = true;
         }
         if redraw {
             if let Some(ref w) = self.window { w.request_redraw(); }
         }
-        let wait_ms = if self.state.mo.busy || self.state.player.as_ref().map_or(false, |p| p.playing) { 16 } else { 100 };
+        let wait_ms = if self.state.mo.busy || self.state.dragging.is_some() || self.state.player.as_ref().map_or(false, |p| p.playing) {
+            8
+        } else {
+            100
+        };
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(wait_ms)));
     }
 }

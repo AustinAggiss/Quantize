@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/c/pw_audio.c");
     println!("cargo:rerun-if-changed=src/c/gpu_enc.c");
     println!("cargo:rerun-if-changed=src/c/kde_dbus.c");
+    println!("cargo:rerun-if-changed=src/c/tray_logo.h");
     println!("cargo:rerun-if-changed=src/c/media_ff.c");
 
     // 1. Compile Vulkan compute shader (BGRA/RGBA -> NV12 + 4-tap area downscale) to SPIR-V

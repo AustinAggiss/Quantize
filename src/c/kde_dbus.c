@@ -8,6 +8,7 @@
 #include <string.h>
 #include <systemd/sd-bus.h>
 #include <unistd.h>
+#include "tray_logo.h"
 
 /*
  * Native KDE Plasma 6 D-Bus integration via libsystemd sd-bus:
@@ -56,55 +57,50 @@ typedef struct {
     void *userdata;
 } OcKdeDbus;
 
-/* Generate crisp 32x32 ARGB32 tray icon matching OpenClip's 4 states:
- * state: 0=on (white ring+dot), 1=off (grey), 2=paused (grey+bars), 3=saved (white tile+dark mark)
+/* Composite the 32x32 Quantize clapperboard logo into ARGB32 with a status badge:
+ * mode: 0=on (full color + green dot), 1=off (dimmed), 2=paused (dimmed + amber dot), 3=recording/saved (bright red dot)
  */
 static void render_tray_icon(uint8_t *out, int mode) {
     memset(out, 0, 32 * 32 * 4);
     for (int y = 0; y < 32; y++) {
         for (int x = 0; x < 32; x++) {
-            float dx = (float)x - 15.5f;
-            float dy = (float)y - 15.5f;
-            float dist = __builtin_sqrtf(dx * dx + dy * dy);
-            uint8_t a = 0, r = 255, g = 255, b = 255;
+            size_t idx = ((size_t)y * 32 + (size_t)x) * 4;
+            uint8_t r = QUANTIZE_TRAY_RGBA[idx + 0];
+            uint8_t g = QUANTIZE_TRAY_RGBA[idx + 1];
+            uint8_t b = QUANTIZE_TRAY_RGBA[idx + 2];
+            uint8_t a = QUANTIZE_TRAY_RGBA[idx + 3];
 
-            if (mode == 3) {
-                /* Saved / Filming: bright white rounded tile with dark inner circle */
-                float ax = dx < 0 ? -dx : dx;
-                float ay = dy < 0 ? -dy : dy;
-                float qx = ax - 9.0f; if (qx < 0) qx = 0;
-                float qy = ay - 9.0f; if (qy < 0) qy = 0;
-                float sd = __builtin_sqrtf(qx * qx + qy * qy) - 5.0f;
-                if (sd <= 0.5f) {
-                    a = sd <= -0.5f ? 255 : (uint8_t)((0.5f - sd) * 255.0f);
-                    if (dist < 5.5f) { r = 255; g = 92; b = 85; } /* subtle red accent */
-                    else { r = 242; g = 242; b = 242; }
-                }
-            } else {
-                uint8_t v = (mode == 0) ? 245 : 135;
-                r = g = b = v;
-                /* Outer ring (radius 10..13.5) */
-                if (dist >= 9.5f && dist <= 13.8f) {
-                    float edge = dist < 10.5f ? (dist - 9.5f) : (dist > 12.8f ? (13.8f - dist) : 1.0f);
-                    if (edge < 0) edge = 0;
-                    if (edge > 1) edge = 1;
-                    a = (uint8_t)(edge * 255.0f);
-                }
-                if (mode == 2) {
-                    /* Paused: two vertical bars inside */
-                    if (y >= 10 && y <= 21 && ((x >= 11 && x <= 13) || (x >= 18 && x <= 20))) {
-                        a = 255;
-                    }
+            if (mode == 1 || mode == 2) {
+                /* Dimmed / desaturated for Off or Paused */
+                uint8_t lum = (uint8_t)((r * 77 + g * 150 + b * 29) >> 8);
+                r = (uint8_t)((lum * 3 + r) / 4);
+                g = (uint8_t)((lum * 3 + g) / 4);
+                b = (uint8_t)((lum * 3 + b) / 4);
+                a = (uint8_t)((a * 175) / 255);
+            }
+
+            /* Bottom-right status indicator badge (center 24.5, 24.5) */
+            float dx = (float)x - 24.5f;
+            float dy = (float)y - 24.5f;
+            float dist = __builtin_sqrtf(dx * dx + dy * dy);
+            if (dist <= 6.2f) {
+                if (dist <= 4.3f) {
+                    a = 255;
+                    if (mode == 3) { r = 255; g = 82; b = 74; }       /* Recording / Saved */
+                    else if (mode == 0) { r = 64; g = 216; b = 122; } /* Replay active */
+                    else if (mode == 2) { r = 245; g = 185; b = 66; } /* Paused */
+                    else { r = 125; g = 125; b = 125; }               /* Off */
                 } else {
-                    /* Center dot (recording = crisp white/red dot, off = hollow/dim dot) */
-                    if (dist <= 5.2f) {
-                        float edge = dist > 4.2f ? (5.2f - dist) : 1.0f;
-                        a = (uint8_t)(edge * 255.0f);
-                        if (mode == 0) { r = 255; g = 255; b = 255; }
-                    }
+                    /* Crisp dark halo around badge for contrast over the clapperboard */
+                    float edge = dist > 5.2f ? (6.2f - dist) : 1.0f;
+                    uint8_t ha = (uint8_t)(edge * 235.0f);
+                    if (ha > a) a = ha;
+                    r = (uint8_t)((r * (255 - ha) + 12 * ha) / 255);
+                    g = (uint8_t)((g * (255 - ha) + 12 * ha) / 255);
+                    b = (uint8_t)((b * (255 - ha) + 12 * ha) / 255);
                 }
             }
-            size_t idx = ((size_t)y * 32 + (size_t)x) * 4;
+
             out[idx + 0] = a;
             out[idx + 1] = r;
             out[idx + 2] = g;
@@ -120,8 +116,8 @@ static int prop_str(sd_bus *bus, const char *path, const char *iface, const char
     (void)bus; (void)path; (void)iface; (void)err;
     OcKdeDbus *k = (OcKdeDbus *)userdata;
     if (strcmp(prop, "Category") == 0) return sd_bus_message_append(reply, "s", "ApplicationStatus");
-    if (strcmp(prop, "Id") == 0) return sd_bus_message_append(reply, "s", "openclip");
-    if (strcmp(prop, "Title") == 0) return sd_bus_message_append(reply, "s", "OpenClip");
+    if (strcmp(prop, "Id") == 0) return sd_bus_message_append(reply, "s", "quantize");
+    if (strcmp(prop, "Title") == 0) return sd_bus_message_append(reply, "s", "Quantize");
     if (strcmp(prop, "Status") == 0) return sd_bus_message_append(reply, "s", "Active");
     if (strcmp(prop, "IconName") == 0) return sd_bus_message_append(reply, "s", "");
     if (strcmp(prop, "AttentionIconName") == 0) return sd_bus_message_append(reply, "s", "");
