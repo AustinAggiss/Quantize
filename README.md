@@ -16,13 +16,13 @@ A fast, lightweight game clipper and instant replay recorder for Linux, written 
 
 [Features](#features) | [Install](#install) | [How it works](#how-it-works) | [Command line](#command-line) | [Build from source](#build-from-source) | [Releases](https://github.com/G-Man64/Quantize/releases/latest)
 
-**Status:** v0.4.0. Built for Arch Linux and CachyOS with KDE Plasma 6 (Wayland, with X11 fallback). Supports NVIDIA, AMD, and Intel GPUs.
+**Status:** v0.4.1. Built for Arch Linux and CachyOS with KDE Plasma 6 (Wayland, with X11 fallback). Supports NVIDIA, AMD, and Intel GPUs.
 
 ## Features
 
 - **Instant replay:** keeps the last 30 seconds of gameplay ready (configurable from 5 seconds to 10 minutes), stored in RAM or on disk. Press `F8` to save an MP4 clip, or set up to 4 hotkeys with different clip lengths.
 - **Full recordings:** press `Ctrl+F8` to start and stop a continuous recording for a whole match or tutorial. It shares the same encoder as the replay buffer so there is no extra GPU hit, and if your PC crashes or loses power, Quantize recovers the recording next time it starts (losing at most the last second).
-- **Light on GPU and RAM:** captures and encodes straight on your GPU (NVIDIA NVENC, AMD and Intel VA-API, with CPU fallback) and drops to near-zero usage when the screen is still. The recorder and the window run in separate processes, so closing the window frees all UI memory while clipping stays active in the system tray.
+- **Light on GPU and RAM:** captures and encodes straight on your GPU with selectable **H.264**, **HEVC (H.265)**, and **AV1** codecs plus **Performance / Balanced / Quality** GPU speed presets (NVIDIA NVENC, AMD and Intel VA-API, with CPU fallback) and drops to near-zero usage when the screen is still. The recorder and the window run in separate processes, so closing the window frees all UI memory while clipping stays active in the system tray.
 - **Multi-track audio:** records game sound, voice chat, and your microphone through PipeWire. Every clip includes a full mixed track for normal playback, plus separate tracks — automatic **Game**, **Voice**, and **Microphone** splitting (when Sound device is set to **Same as system**), or up to 6 custom audio tracks — so you can adjust or mute voices later.
 - **Built-in library and fast editor:** browse, search (`Ctrl+F`), favourite, and sort clips by game, with a live track volume mixer in the viewer and editor. Trimming copies unchanged video straight through instead of re-encoding the whole file, so edits save almost instantly with no quality loss.
 - **Copy for Discord:** shrinks any clip or trim to fit Discord's `10`, `20`, `50`, or `500 MB` upload limit (or any custom size) using your GPU and copies the file straight to your clipboard, ready to paste.
@@ -35,12 +35,12 @@ Each [GitHub release](https://github.com/G-Man64/Quantize/releases/latest) inclu
 
 ### AppImage (recommended)
 
-Download `Quantize-0.4.0-x86_64.AppImage` from the [latest release](https://github.com/G-Man64/Quantize/releases/latest), make it executable, and run it:
+Download `Quantize-0.4.1-x86_64.AppImage` from the [latest release](https://github.com/G-Man64/Quantize/releases/latest), make it executable, and run it:
 
 ```sh
-chmod +x Quantize-0.4.0-x86_64.AppImage
-./Quantize-0.4.0-x86_64.AppImage         # Start background recorder and tray icon
-./Quantize-0.4.0-x86_64.AppImage --ui    # Open Library, Editor, Stats, and Settings
+chmod +x Quantize-0.4.1-x86_64.AppImage
+./Quantize-0.4.1-x86_64.AppImage         # Start background recorder and tray icon
+./Quantize-0.4.1-x86_64.AppImage --ui    # Open Library, Editor, Stats, and Settings
 ```
 
 - First launch automatically registers the application launcher entry (`~/.local/share/applications/quantize.desktop`) and icons (`~/.local/share/icons/hicolor/`) so Quantize appears in KDE Plasma / desktop app menus and taskbars with its icon (skipped in portable mode).
@@ -72,9 +72,9 @@ For readers who want to know what is under the hood:
 | Area | Implementation |
 |---|---|
 | **Screen capture** | XDG `ScreenCast` portal (persistent `restore_token`, embedded GPU cursor) + PipeWire DMA-BUF, with `MemFd` and X11 `XShm` fallback. |
-| **NVIDIA GPU** | Zero-copy PipeWire DMA-BUF → Vulkan Compute (`convert.comp`, BT.709 `NV12` + downscale, supports >4096 px) → CUDA external memory (`OPAQUE_FD`) → `h264_nvenc`. |
-| **AMD / Intel GPU** | Zero-copy PipeWire DMA-BUF → VA-API (`DRM_PRIME` → `scale_vaapi` → `h264_vaapi`). |
-| **CPU fallback** | `libx264` (`ultrafast` / `zerolatency`) when no hardware encoder is available. |
+| **NVIDIA GPU** | Zero-copy PipeWire DMA-BUF → Vulkan Compute (`convert.comp`, BT.709 `NV12` + downscale, supports >4096 px) → CUDA external memory (`OPAQUE_FD`) → `h264_nvenc`, `hevc_nvenc`, or `av1_nvenc` (Performance `p1`, Balanced `p4`, Quality `p6`). |
+| **AMD / Intel GPU** | Zero-copy PipeWire DMA-BUF → VA-API (`DRM_PRIME` → `scale_vaapi` → `h264_vaapi`, `hevc_vaapi`, or `av1_vaapi`). |
+| **CPU fallback** | `libx264`, `libx265`, or `libsvtav1` when no hardware encoder is available. |
 | **Idle efficiency** | Event-driven compositor frames plus H.264 P-skip repeat frames keep constant frame rate with near-zero idle GPU/CPU usage. |
 | **Audio** | PipeWire 48 kHz stereo → 160 kbps AAC, timestamp-anchored to video with silent-frame skipping so audio never drifts. |
 | **Smart-Cut editor** | Byte-for-byte H.264 stream copy, re-encoding only the partial leading GOP, plus multi-track AAC remix and faststart MP4 output. |
@@ -120,11 +120,11 @@ cargo test --release
 ### Verification commands
 
 ```sh
-# Headless 10-second synthetic capture, continuous recording, and disk replay buffer benchmark
-QUANTIZE_TEST_SYNTHETIC=1 ./dist/Quantize-0.4.0-x86_64.AppImage --test 10 --film --disk --height 1080 --fps 60 --folder /tmp/quantize-bench
+# Headless 10-second synthetic capture, continuous recording, and disk replay buffer benchmark (supports --codec h264|hevc|av1 --speed perf|balanced|quality)
+QUANTIZE_TEST_SYNTHETIC=1 ./dist/Quantize-0.4.1-x86_64.AppImage --test 10 --codec av1 --speed perf --film --disk --height 1080 --fps 60 --folder /tmp/quantize-bench
 
 # Headless UI screenshot render (library, viewer, editor, stats, settings sections, and toast PNGs)
-./dist/Quantize-0.4.0-x86_64.AppImage --shots /tmp/quantize-shots /tmp/quantize-bench
+./dist/Quantize-0.4.1-x86_64.AppImage --shots /tmp/quantize-shots /tmp/quantize-bench
 ```
 
 ## License

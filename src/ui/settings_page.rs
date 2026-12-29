@@ -249,6 +249,48 @@ impl UiState {
         ];
         self.group(c, x, y, w, "Quality", rows);
 
+        let cur_codec = crate::encoder::VideoCodec::from_u32(self.settings.codec);
+        let cur_speed = crate::encoder::EncoderSpeed::from_u32(self.settings.enc_preset);
+        let codec_info = match &self.hw_caps {
+            Some(caps) => {
+                if !caps.backend.is_empty() && !caps.supports(cur_codec) {
+                    format!("{} · No GPU {} — falls back to CPU/H.264", caps.summary(), cur_codec.label())
+                } else {
+                    let hint = match cur_codec {
+                        crate::encoder::VideoCodec::H264 => "universal compatibility",
+                        crate::encoder::VideoCodec::Hevc => "~25–30% smaller files",
+                        crate::encoder::VideoCodec::Av1 => "best compression & lowest bandwidth",
+                    };
+                    format!("{} · {hint}", caps.summary())
+                }
+            }
+            None => match cur_codec {
+                crate::encoder::VideoCodec::H264 => "H.264 — universal compatibility & P-skip idle frames".into(),
+                crate::encoder::VideoCodec::Hevc => "HEVC (H.265) — smaller files at matching quality".into(),
+                crate::encoder::VideoCodec::Av1 => "AV1 — best compression & hardware efficiency (RTX 40/50, RX 7000+, Arc)".into(),
+            },
+        };
+        let speed_info = match cur_speed {
+            crate::encoder::EncoderSpeed::Performance => "Lowest GPU load & max game FPS (NVENC p1 / ultra-low latency)",
+            crate::encoder::EncoderSpeed::Balanced => "Balanced GPU usage & sharpness (NVENC p4 / low latency)",
+            crate::encoder::EncoderSpeed::Quality => "Higher compression quality with spatial AQ (NVENC p6)",
+        };
+        let codec_choices = vec![
+            ("H.264".into(), self.settings.codec == 0, Action::SetCodec(0)),
+            ("HEVC".into(), self.settings.codec == 1, Action::SetCodec(1)),
+            ("AV1".into(), self.settings.codec == 2, Action::SetCodec(2)),
+        ];
+        let speed_choices = vec![
+            ("Performance".into(), self.settings.enc_preset == 0, Action::SetEncPreset(0)),
+            ("Balanced".into(), self.settings.enc_preset == 1, Action::SetEncPreset(1)),
+            ("Quality".into(), self.settings.enc_preset == 2, Action::SetEncPreset(2)),
+        ];
+        let enc_rows = vec![
+            row("Video codec", codec_info, Ctl::Choices(codec_choices, None)),
+            row("Encoder speed", speed_info, Ctl::Choices(speed_choices, None)),
+        ];
+        self.group(c, x, y, w, "GPU Encoder", enc_rows);
+
         let now = if self.settings.screen.is_empty() {
             "Auto".into()
         } else {
@@ -260,7 +302,7 @@ impl UiState {
         }
         rows.push(row("Buffer on disk", "Uses less RAM via a temp file", Ctl::Toggle(self.settings.disk, Action::ToggleDisk)));
         self.group(c, x, y, w, "Capture", rows);
-        self.note(c, x, y, w, "Quality or buffer changes restart replay.");
+        self.note(c, x, y, w, "Codec, quality, or buffer changes restart replay.");
     }
 
     fn sec_audio(&mut self, c: &mut Canvas, x: f32, y: &mut f32, w: f32) {

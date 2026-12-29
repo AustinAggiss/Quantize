@@ -1138,7 +1138,17 @@ mod tests {
         // Encode 90 frames @ 30fps (3.0s) with keyframes at 0 and 60 (t=2.0s)
         let (w, h, fps) = (320u32, 180u32, 30u32);
         let cap = crate::capture::Capture::dummy(w, h);
-        let mut enc = crate::encoder::Encoder::new(&cap, w, h, fps, crate::encoder::RateControl::Vbr(800_000), 60).unwrap();
+        let mut enc = crate::encoder::Encoder::new(
+            &cap,
+            crate::encoder::VideoCodec::H264,
+            crate::encoder::EncoderSpeed::Balanced,
+            w,
+            h,
+            fps,
+            crate::encoder::RateControl::Vbr(800_000),
+            60,
+        )
+        .unwrap();
         let mut bgra = vec![0u8; (w * h * 4) as usize];
         let mut vframes: Vec<mp4::Frame> = Vec::new();
         let mut sps = Vec::new();
@@ -1155,7 +1165,7 @@ mod tests {
                 cpu_stride: w * 4,
                 ..Default::default()
             };
-            enc.encode_frame(&cap, &f, i, i == 0 || i == 60, &mut |pkt, pts| {
+            enc.encode_frame(&cap, &f, i, i == 0 || i == 60, &mut |pkt, pts, _key| {
                 let mut avcc = Vec::new();
                 let key = mp4::annexb_to_avcc(pkt, &mut avcc, &mut sps, &mut pps);
                 if !avcc.is_empty() {
@@ -1183,7 +1193,7 @@ mod tests {
             AudioInfo { frames: aframes.clone(), lead_ms: 0, bitrate: AAC_BITRATE, name: "Game".into() },
             AudioInfo { frames: aframes, lead_ms: 0, bitrate: AAC_BITRATE, name: "Voice".into() },
         ];
-        let vinfo = mp4::VideoInfo { width: w, height: h, fps, sps: &sps, pps: &pps, pps2: None };
+        let vinfo = mp4::VideoInfo { codec: crate::encoder::VideoCodec::H264, width: w, height: h, fps, sps: &sps, pps: &pps, pps2: None };
         mp4::write(&src, &vinfo, &vframes, &audio).unwrap();
         assert!(is_ours(&src));
         assert!(is_h264(&src));

@@ -496,6 +496,8 @@ impl Daemon {
             clip_seconds: s.longest(),
             rc: crate::encoder::RateControl::Quality(s.quality),
             quality: Some(s.quality),
+            codec: crate::encoder::VideoCodec::from_u32(s.codec),
+            speed: crate::encoder::EncoderSpeed::from_u32(s.enc_preset),
             height: s.height,
             folder: s.folder.clone(),
             desktop_audio: s.desktop_audio,

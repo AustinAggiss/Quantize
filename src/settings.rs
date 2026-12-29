@@ -212,6 +212,10 @@ pub struct Settings {
     pub height: u32,
     /// 1 to 100. Higher is a better picture and a larger buffer.
     pub quality: u32,
+    /// Video codec: 0 = H.264, 1 = HEVC (H.265), 2 = AV1.
+    pub codec: u32,
+    /// GPU encoder speed preset: 0 = Performance, 1 = Balanced, 2 = Quality.
+    pub enc_preset: u32,
     /// Canonical virtual key code. 0x77 is F8.
     pub hotkey_vk: u32,
     /// 1 = Alt, 2 = Ctrl, 4 = Shift, 8 = Meta. Add the numbers.
@@ -295,6 +299,8 @@ impl Default for Settings {
             fps: 60,
             height: 0,
             quality: 70,
+            codec: 0,
+            enc_preset: 1,
             hotkey_vk: 0x77,
             hotkey_mods: 0,
             more: vec![],
@@ -436,6 +442,16 @@ impl Settings {
                 ("fps", Some(n)) => s.fps = n,
                 ("height", Some(n)) => s.height = n,
                 ("quality", Some(n)) => s.quality = n,
+                ("codec", _) => {
+                    if let Some(c) = crate::encoder::VideoCodec::from_str_name(v) {
+                        s.codec = c.as_id();
+                    }
+                }
+                ("enc_preset", _) => {
+                    if let Some(p) = crate::encoder::EncoderSpeed::from_str_name(v) {
+                        s.enc_preset = p.as_id();
+                    }
+                }
                 ("hotkey_vk", Some(n)) => s.hotkey_vk = n,
                 ("hotkey_mods", Some(n)) => s.hotkey_mods = n,
                 ("key", _) => {
@@ -523,11 +539,13 @@ impl Settings {
             None => String::new(),
         };
         let text = format!(
-            "clip_seconds={}\nfps={}\nheight={}\nquality={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ncut_folder={}\ncompressed_folder={}\n{}desktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\nui_scale={}\nsidebar={}\nsidebar_wide={}\naudio_tracks={}\n{}{}",
+            "clip_seconds={}\nfps={}\nheight={}\nquality={}\ncodec={}\nenc_preset={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ncut_folder={}\ncompressed_folder={}\n{}desktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\nui_scale={}\nsidebar={}\nsidebar_wide={}\naudio_tracks={}\n{}{}",
             self.clip_seconds,
             self.fps,
             self.height,
             self.quality,
+            crate::encoder::VideoCodec::from_u32(self.codec).config_name(),
+            crate::encoder::EncoderSpeed::from_u32(self.enc_preset).config_name(),
             self.hotkey_vk,
             self.hotkey_mods,
             self.more.iter().map(|k| format!("key={},{},{}\n", k.seconds, k.vk, k.mods)).collect::<String>(),
@@ -902,6 +920,19 @@ mod tests {
         assert_eq!(loaded.effective_cut_folder(), PathBuf::from("/tmp/quantize-cuts"));
         assert_eq!(loaded.effective_compressed_folder(), PathBuf::from("/tmp/quantize-compressed"));
         assert_eq!(loaded.custom_preset, Some((1440, 144, 85)));
+
+        // Codec and encoder speed roundtrip + restart check
+        let mut s_av1 = Settings::default();
+        s_av1.codec = 2; // AV1
+        s_av1.enc_preset = 0; // Performance
+        assert!(Settings::default().restarts(&s_av1), "codec change must restart recorder");
+        let mut s_spd = Settings::default();
+        s_spd.enc_preset = 2; // Quality
+        assert!(Settings::default().restarts(&s_spd), "encoder speed change must restart recorder");
+        s_av1.save_to(&p).unwrap();
+        let loaded_av1 = Settings::load_from(&p);
+        assert_eq!(loaded_av1.codec, 2);
+        assert_eq!(loaded_av1.enc_preset, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

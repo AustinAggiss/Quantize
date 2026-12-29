@@ -218,13 +218,34 @@ pub struct Ring {
     /// How much of `bytes` is in RAM.
     pub ram: usize,
     writer: Option<Writer>,
+    pub codec: crate::encoder::VideoCodec,
+    pub vps: Vec<u8>,
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
 }
 
 impl Ring {
     pub fn new(max_frames: u64) -> Self {
-        Ring { frames: VecDeque::new(), keys: VecDeque::new(), max_frames, bytes: 0, ram: 0, writer: None, sps: Vec::new(), pps: Vec::new() }
+        Ring {
+            frames: VecDeque::new(),
+            keys: VecDeque::new(),
+            max_frames,
+            bytes: 0,
+            ram: 0,
+            writer: None,
+            codec: crate::encoder::VideoCodec::H264,
+            vps: Vec::new(),
+            sps: Vec::new(),
+            pps: Vec::new(),
+        }
+    }
+
+    pub fn headers_ready(&self) -> bool {
+        match self.codec {
+            crate::encoder::VideoCodec::H264 => self.sps.len() >= 4 && !self.pps.is_empty(),
+            crate::encoder::VideoCodec::Hevc => self.sps.len() >= 15 && !self.pps.is_empty() && !self.vps.is_empty(),
+            crate::encoder::VideoCodec::Av1 => self.sps.len() >= 4,
+        }
     }
 
     /// Keep the frames in this file. Only the newest seconds are in RAM.

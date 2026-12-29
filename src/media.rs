@@ -497,6 +497,42 @@ pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> bool {
     try_tool("xclip", &["-selection", "clipboard", "-t", "text/uri-list"])
 }
 
+/// Copy plain UTF-8 text to Wayland (`wl-copy`) or X11 (`xclip`) clipboard.
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    let try_tool = |cmd: &str, args: &[&str]| -> bool {
+        let Ok(mut child) = Command::new(cmd).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        child.wait().map_or(false, |s| s.success())
+    };
+    if std::env::var("WAYLAND_DISPLAY").map_or(false, |v| !v.is_empty()) {
+        if try_tool("wl-copy", &[]) {
+            return true;
+        }
+    }
+    try_tool("xclip", &["-selection", "clipboard"])
+}
+
+/// Read plain UTF-8 text from Wayland (`wl-paste`) or X11 (`xclip`) clipboard.
+pub fn paste_text_from_clipboard() -> Option<String> {
+    let try_tool = |cmd: &str, args: &[&str]| -> Option<String> {
+        let out = Command::new(cmd).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8(out.stdout).ok()
+    };
+    if std::env::var("WAYLAND_DISPLAY").map_or(false, |v| !v.is_empty()) {
+        if let Some(s) = try_tool("wl-paste", &["--no-newline"]) {
+            return Some(s);
+        }
+    }
+    try_tool("xclip", &["-selection", "clipboard", "-o"])
+}
+
 /// Outcome of waiting for one clipboard paste (for 1-by-1 Discord sequential sending).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasteWait {

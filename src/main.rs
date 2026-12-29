@@ -29,7 +29,7 @@ mod ui;
 mod update;
 mod vk_convert;
 
-use encoder::RateControl;
+use encoder::{EncoderSpeed, RateControl, VideoCodec};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
@@ -42,6 +42,8 @@ fn test_mode(args: &[String]) {
         clip_seconds: d.clip_seconds,
         rc: RateControl::Quality(d.quality),
         quality: Some(d.quality),
+        codec: VideoCodec::from_u32(d.codec),
+        speed: EncoderSpeed::from_u32(d.enc_preset),
         height: 0,
         folder: d.folder,
         desktop_audio: true,
@@ -109,6 +111,14 @@ fn test_mode(args: &[String]) {
             "--folder" => {
                 i += 1;
                 cfg.folder = PathBuf::from(&args[i]);
+            }
+            "--codec" => {
+                i += 1;
+                cfg.codec = VideoCodec::from_str_name(&args[i]).expect("codec expected: h264, hevc, or av1");
+            }
+            "--speed" => {
+                i += 1;
+                cfg.speed = EncoderSpeed::from_str_name(&args[i]).expect("speed expected: perf, balanced, or quality");
             }
             other => {
                 eprintln!("unknown option {other}");

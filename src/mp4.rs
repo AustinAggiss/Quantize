@@ -1,8 +1,9 @@
-//! Minimal MP4 writer: one H.264 video track and up to four AAC audio tracks.
+//! Minimal MP4 writer: one video track (H.264, HEVC, or AV1) and up to six AAC audio tracks.
 //!
 //! The clip is complete in RAM at save time. Thus the index (`moov`) goes
 //! before the data (`mdat`), and players can start the clip at once.
 
+use crate::encoder::VideoCodec;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Write};
@@ -76,6 +77,225 @@ pub fn annexb_to_avcc(src: &[u8], out: &mut Vec<u8>, sps: &mut Vec<u8>, pps: &mu
     key
 }
 
+/// Convert one HEVC access unit from Annex B (start codes) to MP4 HVCC form.
+/// VPS, SPS, and PPS go to `vps`/`sps`/`pps` and not to `out`. Returns true for an IRAP keyframe.
+pub fn annexb_to_hvcc(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    vps: &mut Vec<u8>,
+    sps: &mut Vec<u8>,
+    pps: &mut Vec<u8>,
+) -> bool {
+    let mut key = false;
+    let mut start = start_code(src, 0).map(|i| i + 3);
+    while let Some(s) = start {
+        let code = start_code(src, s);
+        let mut end = code.unwrap_or(src.len());
+        let next = code.map(|i| i + 3);
+        while end > s && src[end - 1] == 0 {
+            end -= 1;
+        }
+        let nal = &src[s..end];
+        if nal.len() >= 2 {
+            match (nal[0] >> 1) & 0x3f {
+                32 => {
+                    if vps.as_slice() != nal {
+                        vps.clear();
+                        vps.extend_from_slice(nal);
+                    }
+                }
+                33 => {
+                    if sps.as_slice() != nal {
+                        sps.clear();
+                        sps.extend_from_slice(nal);
+                    }
+                }
+                34 => {
+                    if pps.as_slice() != nal {
+                        pps.clear();
+                        pps.extend_from_slice(nal);
+                    }
+                }
+                35 => {} // access unit delimiter: omit in MP4
+                t => {
+                    if matches!(t, 19 | 20 | 21) {
+                        key = true;
+                    }
+                    out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                    out.extend_from_slice(nal);
+                }
+            }
+        }
+        start = next;
+    }
+    key
+}
+
+fn read_leb128(src: &[u8], pos: &mut usize) -> Option<usize> {
+    let mut val = 0usize;
+    for i in 0..8 {
+        let b = *src.get(*pos)?;
+        *pos += 1;
+        val |= ((b & 0x7f) as usize) << (i * 7);
+        if b & 0x80 == 0 {
+            return Some(val);
+        }
+    }
+    None
+}
+
+struct Av1Bits<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Av1Bits<'a> {
+    fn bit(&mut self) -> Option<u32> {
+        let b = *self.data.get(self.pos / 8)?;
+        let v = (b >> (7 - self.pos % 8)) & 1;
+        self.pos += 1;
+        Some(v as u32)
+    }
+    fn bits(&mut self, n: u32) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = (v << 1) | self.bit()?;
+        }
+        Some(v)
+    }
+    fn uvlc(&mut self) -> Option<u32> {
+        let mut lz = 0u32;
+        while self.bit()? == 0 {
+            lz += 1;
+            if lz >= 32 {
+                return Some(u32::MAX);
+            }
+        }
+        let val = self.bits(lz)?;
+        Some(val + (1u32 << lz) - 1)
+    }
+}
+
+/// Build an ISO BMFF `av1C` box body (4-byte header + Sequence Header OBU) from a Sequence Header OBU.
+fn av1c_from_seq_obu(full_obu: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
+    let mut br = Av1Bits { data: payload, pos: 0 };
+    let seq_profile = br.bits(3)? as u8;
+    let _still_picture = br.bit()?;
+    let reduced = br.bit()?;
+    let (seq_level_idx_0, seq_tier_0) = if reduced != 0 {
+        (br.bits(5)? as u8, 0u8)
+    } else {
+        let timing = br.bit()?;
+        if timing != 0 {
+            br.bits(32)?;
+            br.bits(32)?;
+            if br.bit()? != 0 {
+                br.uvlc()?;
+            }
+            if br.bit()? != 0 {
+                br.bits(5)?;
+                br.bits(32)?;
+                br.bits(5)?;
+                br.bits(5)?;
+            }
+        }
+        let _init_delay = br.bit()?;
+        let _op_cnt_m1 = br.bits(5)?;
+        let _op_idc_0 = br.bits(12)?;
+        let lvl = br.bits(5)? as u8;
+        let tier = if lvl > 7 { br.bit()? as u8 } else { 0 };
+        (lvl, tier)
+    };
+    let mut out = Vec::with_capacity(4 + full_obu.len());
+    out.push(0x81); // marker=1, version=1
+    out.push(((seq_profile & 0x07) << 5) | (seq_level_idx_0 & 0x1f));
+    // 8-bit 4:2:0 (high_bitdepth=0, twelve_bit=0, monochrome=0, subsampling_x=1, subsampling_y=1, chroma_pos=0)
+    out.push(((seq_tier_0 & 0x01) << 7) | 0x0c);
+    out.push(0x00);
+    out.extend_from_slice(full_obu);
+    Some(out)
+}
+
+/// Extract an `av1C` box body from AV1 extradata or an OBU stream if a Sequence Header OBU is present.
+pub fn av1_extract_config(src: &[u8], av1c: &mut Vec<u8>) {
+    // Already formatted as av1C (marker=1, version=1) when extradata comes from global-header encoders
+    if src.len() >= 4 && src[0] == 0x81 {
+        let first_obu_type = src.get(4).map(|b| (b >> 3) & 0x0f);
+        if src.len() == 4 || first_obu_type == Some(1) {
+            if av1c.as_slice() != src {
+                av1c.clear();
+                av1c.extend_from_slice(src);
+            }
+            return;
+        }
+    }
+    let mut dummy = Vec::new();
+    let _ = av1_parse_packet(src, &mut dummy, av1c);
+}
+
+/// Parse an AV1 OBU packet for MP4 `av01` storage:
+/// - Strips `OBU_TEMPORAL_DELIMITER` (forbidden in ISO BMFF AV1 samples)
+/// - Captures `OBU_SEQUENCE_HEADER` into `av1c`
+/// - Copies all remaining OBUs into `out`
+/// Returns true if the packet contains a key frame.
+pub fn av1_parse_packet(src: &[u8], out: &mut Vec<u8>, av1c: &mut Vec<u8>) -> bool {
+    let mut key = false;
+    let mut i = 0;
+    while i < src.len() {
+        let start = i;
+        let hdr = src[i];
+        i += 1;
+        let obu_type = (hdr >> 3) & 0x0f;
+        let has_ext = (hdr & 0x04) != 0;
+        let has_size = (hdr & 0x02) != 0;
+        if has_ext {
+            if i >= src.len() {
+                break;
+            }
+            i += 1;
+        }
+        let payload_start;
+        let end;
+        if has_size {
+            let Some(sz) = read_leb128(src, &mut i) else { break };
+            payload_start = i;
+            end = (payload_start + sz).min(src.len());
+        } else {
+            payload_start = i;
+            end = src.len();
+        }
+        let full_obu = &src[start..end];
+        let payload = &src[payload_start..end];
+        i = end;
+
+        match obu_type {
+            2 => continue, // OBU_TEMPORAL_DELIMITER: strip in MP4
+            1 => {
+                // OBU_SEQUENCE_HEADER
+                if let Some(cfg) = av1c_from_seq_obu(full_obu, payload) {
+                    if av1c.as_slice() != cfg.as_slice() {
+                        av1c.clear();
+                        av1c.extend_from_slice(&cfg);
+                    }
+                }
+            }
+            3 | 6 => {
+                // OBU_FRAME_HEADER or OBU_FRAME: bit 0 = show_existing_frame, bits 1..3 = frame_type (0 = KEY)
+                if let Some(&b0) = payload.first() {
+                    let show_existing = (b0 >> 7) & 1;
+                    let frame_type = (b0 >> 5) & 3;
+                    if show_existing == 0 && frame_type == 0 {
+                        key = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        out.extend_from_slice(full_obu);
+    }
+    key
+}
+
 pub fn bx(out: &mut Vec<u8>, name: &[u8; 4], f: impl FnOnce(&mut Vec<u8>)) {
     let s = out.len();
     out.extend_from_slice(&[0; 4]);
@@ -98,13 +318,26 @@ pub fn zeros(o: &mut Vec<u8>, n: usize) {
 pub const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
 
 pub struct VideoInfo<'a> {
+    pub codec: VideoCodec,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// H.264: SPS; HEVC: SPS; AV1: `av1C` box body (4-byte header + Sequence Header OBU).
     pub sps: &'a [u8],
+    /// H.264: PPS; HEVC: PPS; AV1: unused.
     pub pps: &'a [u8],
-    /// A second picture parameter set, for the repeat frames (see h264.rs).
+    /// H.264: optional second PPS for repeat frames (see h264.rs); HEVC: VPS; AV1: unused.
     pub pps2: Option<&'a [u8]>,
+}
+
+impl<'a> VideoInfo<'a> {
+    pub fn ready(&self) -> bool {
+        match self.codec {
+            VideoCodec::H264 => self.sps.len() >= 4 && !self.pps.is_empty(),
+            VideoCodec::Hevc => self.sps.len() >= 15 && !self.pps.is_empty() && self.pps2.is_some_and(|v| !v.is_empty()),
+            VideoCodec::Av1 => self.sps.len() >= 4,
+        }
+    }
 }
 
 /// AAC-LC, 48 kHz, stereo. One frame has 1024 samples.
@@ -309,7 +542,31 @@ pub fn mp4a(m: &mut Vec<u8>, bitrate: u32) {
     });
 }
 
-/// The header of the video track: H.264.
+fn colr_bt709(m: &mut Vec<u8>) {
+    bx(m, b"colr", |m| {
+        m.extend_from_slice(b"nclx");
+        u16b(m, 1); // BT.709 primaries
+        u16b(m, 1); // BT.709 transfer
+        u16b(m, 1); // BT.709 matrix
+        m.push(0);  // limited range (MPEG)
+    });
+}
+
+fn unescape_rbsp(nal: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(nal.len());
+    let mut zeros = 0u32;
+    for &b in nal {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        out.push(b);
+    }
+    out
+}
+
+/// The header of the video track: H.264 (`avc1`).
 pub fn avc1(m: &mut Vec<u8>, v: &VideoInfo) {
     bx(m, b"avc1", |m| {
         zeros(m, 6);
@@ -341,7 +598,92 @@ pub fn avc1(m: &mut Vec<u8>, v: &VideoInfo) {
                 m.extend_from_slice(p);
             }
         });
+        colr_bt709(m);
     });
+}
+
+/// The header of the video track: HEVC (`hvc1` + `hvcC`).
+pub fn hvc1(m: &mut Vec<u8>, v: &VideoInfo) {
+    let vps = v.pps2.unwrap_or(&[]);
+    let rbsp = unescape_rbsp(v.sps);
+    // In HEVC SPS RBSP: [0..2] NAL hdr, [2] vps_id(4)|max_sub_layers(3)|nested(1), [3..15] profile_tier_level (12 bytes)
+    let ptl: [u8; 12] = if rbsp.len() >= 15 {
+        rbsp[3..15].try_into().unwrap()
+    } else {
+        [0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x99]
+    };
+    bx(m, b"hvc1", |m| {
+        zeros(m, 6);
+        u16b(m, 1);
+        zeros(m, 16);
+        u16b(m, v.width as u16);
+        u16b(m, v.height as u16);
+        u32b(m, 0x0048_0000);
+        u32b(m, 0x0048_0000);
+        u32b(m, 0);
+        u16b(m, 1);
+        zeros(m, 32);
+        u16b(m, 0x0018);
+        u16b(m, 0xffff);
+        bx(m, b"hvcC", |m| {
+            m.push(1); // configurationVersion
+            m.extend_from_slice(&ptl);
+            u16b(m, 0xf000); // min_spatial_segmentation_idc = 0
+            m.push(0xfc);    // parallelismType = 0
+            m.push(0xfd);    // chromaFormat = 1 (4:2:0)
+            m.push(0xf8);    // bitDepthLumaMinus8 = 0 (8-bit)
+            m.push(0xf8);    // bitDepthChromaMinus8 = 0 (8-bit)
+            u16b(m, 0);      // avgFrameRate = 0
+            m.push(0x0f);    // constantFrameRate=0, numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=3 (4-byte)
+            m.push(3);       // numOfArrays: VPS, SPS, PPS
+            for (nal_type, data) in [(32u8, vps), (33u8, v.sps), (34u8, v.pps)] {
+                m.push(0x80 | nal_type);
+                u16b(m, 1);
+                u16b(m, data.len() as u16);
+                m.extend_from_slice(data);
+            }
+        });
+        colr_bt709(m);
+    });
+}
+
+/// The header of the video track: AV1 (`av01` + `av1C`).
+pub fn av01(m: &mut Vec<u8>, v: &VideoInfo) {
+    bx(m, b"av01", |m| {
+        zeros(m, 6);
+        u16b(m, 1);
+        zeros(m, 16);
+        u16b(m, v.width as u16);
+        u16b(m, v.height as u16);
+        u32b(m, 0x0048_0000);
+        u32b(m, 0x0048_0000);
+        u32b(m, 0);
+        u16b(m, 1);
+        zeros(m, 32);
+        u16b(m, 0x0018);
+        u16b(m, 0xffff);
+        bx(m, b"av1C", |m| {
+            m.extend_from_slice(v.sps);
+        });
+        colr_bt709(m);
+    });
+}
+
+/// Write the appropriate MP4 visual sample entry box (`avc1`, `hvc1`, or `av01`).
+pub fn video_sample_entry(m: &mut Vec<u8>, v: &VideoInfo) {
+    match v.codec {
+        VideoCodec::H264 => avc1(m, v),
+        VideoCodec::Hevc => hvc1(m, v),
+        VideoCodec::Av1 => av01(m, v),
+    }
+}
+
+pub fn ftyp_brands(codec: VideoCodec) -> &'static [u8; 16] {
+    match codec {
+        VideoCodec::H264 => b"isomiso2avc1mp41",
+        VideoCodec::Hevc => b"isomiso2hvc1mp41",
+        VideoCodec::Av1 => b"isomiso2av01mp41",
+    }
 }
 
 fn build_moov(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo], data_start: u64, long: bool) -> Vec<u8> {
@@ -381,7 +723,7 @@ fn build_moov(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo], data_start: 
                         bx(m, b"stsd", |m| {
                             u32b(m, 0);
                             u32b(m, 1);
-                            avc1(m, v);
+                            video_sample_entry(m, v);
                         });
                         // Frame lengths. With no missing frame this is one entry: constant frame rate.
                         bx(m, b"stts", |m| {
@@ -479,7 +821,7 @@ pub fn header(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo]) -> (Vec<u8>,
     bx(&mut head, b"ftyp", |m| {
         m.extend_from_slice(b"isom");
         u32b(m, 0x200);
-        m.extend_from_slice(b"isomiso2avc1mp41");
+        m.extend_from_slice(ftyp_brands(v.codec));
     });
     // The index size does not depend on the offsets. Build it one time to learn its size.
     let moov_len = build_moov(v, frames, audio, 0, long).len();
@@ -495,7 +837,7 @@ pub fn header(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo]) -> (Vec<u8>,
 
 /// Write a clip. `frames` must start with a keyframe.
 pub fn write(path: &Path, v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo]) -> io::Result<(u64, std::path::PathBuf)> {
-    if frames.is_empty() || v.sps.len() < 4 || v.pps.is_empty() {
+    if frames.is_empty() || !v.ready() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "no video data"));
     }
     if let Some(parent) = path.parent() {
@@ -696,5 +1038,43 @@ mod start_code_tests {
         assert_eq!(std::fs::read(&p1).unwrap(), b"first");
         assert_eq!(std::fs::read(&p2).unwrap(), b"second");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hevc_and_av1_muxing_headers() {
+        // Minimal Annex B HEVC packet with VPS(32), SPS(33), PPS(34), IDR_W_RADL(19)
+        let mut hevc_pkt = Vec::new();
+        hevc_pkt.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01]); // VPS (32 << 1 = 0x40)
+        hevc_pkt.extend_from_slice(&[0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x99]); // SPS (33 << 1 = 0x42)
+        hevc_pkt.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01, 0xc0, 0xf2]); // PPS (34 << 1 = 0x44)
+        hevc_pkt.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0xaa, 0xbb]); // IDR_W_RADL (19 << 1 = 0x26)
+        let (mut out, mut vps, mut sps, mut pps) = (vec![], vec![], vec![], vec![]);
+        let key = annexb_to_hvcc(&hevc_pkt, &mut out, &mut vps, &mut sps, &mut pps);
+        assert!(key);
+        assert!(!vps.is_empty() && sps.len() >= 15 && !pps.is_empty());
+        assert_eq!(out, [0, 0, 0, 4, 0x26, 0x01, 0xaa, 0xbb]);
+        let info = VideoInfo { codec: VideoCodec::Hevc, width: 1920, height: 1080, fps: 60, sps: &sps, pps: &pps, pps2: Some(&vps) };
+        assert!(info.ready());
+        let (hdr, _) = header(&info, &[Frame { data: out.into(), key: true, index: 0 }], &[]);
+        assert!(hdr.windows(4).any(|w| w == b"hvc1"));
+        assert!(hdr.windows(4).any(|w| w == b"hvcC"));
+
+        // Minimal AV1 packet with Temporal Delimiter (type 2, stripped) + Sequence Header (type 1) + Key Frame (type 6)
+        let mut av1_pkt = Vec::new();
+        av1_pkt.extend_from_slice(&[0x12, 0x00]); // OBU_TEMPORAL_DELIMITER (type=2, has_size=1, size=0)
+        // OBU_SEQUENCE_HEADER (type=1, has_size=1, size=4): profile=0, still=0, reduced=1, level=8 (01000) -> 0b000_0_1_010, 0b00...
+        av1_pkt.extend_from_slice(&[0x0a, 0x04, 0x0a, 0x00, 0x00, 0x00]);
+        av1_pkt.extend_from_slice(&[0x32, 0x02, 0x00, 0x11]); // OBU_FRAME (type=6, has_size=1, size=2, show_existing=0, KEY=0)
+        let (mut av1_out, mut av1c) = (vec![], vec![]);
+        let av1_key = av1_parse_packet(&av1_pkt, &mut av1_out, &mut av1c);
+        assert!(av1_key);
+        assert_eq!(av1c[0], 0x81);
+        assert_eq!(av1c[1], 8); // profile 0, level 8
+        assert!(!av1_out.starts_with(&[0x12, 0x00]), "TD OBU must be stripped");
+        let av1_info = VideoInfo { codec: VideoCodec::Av1, width: 1920, height: 1080, fps: 60, sps: &av1c, pps: &[], pps2: None };
+        assert!(av1_info.ready());
+        let (av1_hdr, _) = header(&av1_info, &[Frame { data: av1_out.into(), key: true, index: 0 }], &[]);
+        assert!(av1_hdr.windows(4).any(|w| w == b"av01"));
+        assert!(av1_hdr.windows(4).any(|w| w == b"av1C"));
     }
 }

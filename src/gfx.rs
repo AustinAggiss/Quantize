@@ -72,6 +72,13 @@ impl R {
     pub fn bottom(&self) -> f32 {
         self.y + self.h
     }
+    pub fn intersect(&self, o: R) -> R {
+        let x0 = self.x.max(o.x);
+        let y0 = self.y.max(o.y);
+        let x1 = self.right().min(o.right());
+        let y1 = self.bottom().min(o.bottom());
+        r(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -956,6 +963,66 @@ impl Canvas {
             prev = Some(gid);
         }
         w
+    }
+
+    /// Exact logical X offset of UTF-8 byte index `byte_idx` within `text`,
+    /// matching `Canvas::text`'s quantized glyph scaling.
+    pub fn text_x(&self, text: &str, byte_idx: usize, size: f32, bold: bool) -> f32 {
+        let end = byte_idx.min(text.len());
+        let scale = self.scale.max(0.01);
+        let px_size = (size * scale).max(4.0);
+        let size_q = (px_size * 4.0).round() as u16;
+        let px_scale = PxScale::from(size_q as f32 * 0.25);
+        let font = if bold { &self.font_bold } else { &self.font_reg };
+        let scaled = font.as_scaled(px_scale);
+        let mut pen_x = 0.0f32;
+        let mut prev = None;
+        for (bi, ch) in text.char_indices() {
+            if bi >= end {
+                break;
+            }
+            let gid = font.glyph_id(ch);
+            if let Some(p) = prev {
+                pen_x += scaled.kern(p, gid);
+            }
+            pen_x += scaled.h_advance(gid);
+            prev = Some(gid);
+        }
+        if let Some(next_ch) = text.get(end..).and_then(|s| s.chars().next()) {
+            if let Some(p) = prev {
+                pen_x += scaled.kern(p, font.glyph_id(next_ch));
+            }
+        }
+        pen_x / scale
+    }
+
+    /// Nearest UTF-8 byte index in `text` for a logical X offset from the start of the text.
+    pub fn text_index_at(&self, text: &str, target_x: f32, size: f32, bold: bool) -> usize {
+        if target_x <= 0.0 || text.is_empty() {
+            return 0;
+        }
+        let scale = self.scale.max(0.01);
+        let target_px = target_x * scale;
+        let px_size = (size * scale).max(4.0);
+        let size_q = (px_size * 4.0).round() as u16;
+        let px_scale = PxScale::from(size_q as f32 * 0.25);
+        let font = if bold { &self.font_bold } else { &self.font_reg };
+        let scaled = font.as_scaled(px_scale);
+        let mut pen_x = 0.0f32;
+        let mut prev = None;
+        for (bi, ch) in text.char_indices() {
+            let gid = font.glyph_id(ch);
+            if let Some(p) = prev {
+                pen_x += scaled.kern(p, gid);
+            }
+            let adv = scaled.h_advance(gid);
+            if target_px < pen_x + adv * 0.5 {
+                return bi;
+            }
+            pen_x += adv;
+            prev = Some(gid);
+        }
+        text.len()
     }
 
     /// Draw single-line text aligned inside `b` with glyph caching & fast integer alpha blitting.

@@ -327,7 +327,14 @@ fn facts(s: &Settings) -> Vec<(&'static str, String)> {
     vec![
         ("Keys", s.keys().iter().map(|k| format!("{} {} s", k.name(), k.seconds)).collect::<Vec<_>>().join(", ")),
         ("Recording key", s.record().map_or("none".into(), |k| k.name())),
-        ("Video", format!("{}, {} fps, quality {}", if s.height == 0 { "size of the screen".into() } else { format!("{} lines", s.height) }, s.fps, s.quality)),
+        ("Video", format!(
+            "{}, {} fps, quality {}, {} ({})",
+            if s.height == 0 { "size of the screen".into() } else { format!("{} lines", s.height) },
+            s.fps,
+            s.quality,
+            crate::encoder::VideoCodec::from_u32(s.codec).label(),
+            crate::encoder::EncoderSpeed::from_u32(s.enc_preset).label(),
+        )),
         ("Recorded screen", own(&s.screen).into()),
         ("Replay", if s.disk { "on the disk" } else { "in RAM" }.into()),
         ("Audio tracks", if s.audio_tracks == 0 { "automatic".into() } else { format!("{} custom", s.audio_tracks) }),

@@ -10,6 +10,7 @@
 #![allow(dead_code)]
 
 use crate::audio::{self, AudioShared, FRAME, RATE, SILENT_FRAME};
+use crate::encoder::VideoCodec;
 use crate::h264::{self, Filler, StreamInfo};
 use crate::mp4::{self, bx, u16b, u32b, zeros, Frame};
 use crate::recorder::{clip_path, Naming, Shared};
@@ -41,6 +42,7 @@ pub fn done(what: usize) -> Option<PathBuf> {
 const DATA: &str = "quantize-film";
 const LIST: &str = "quantize-list";
 const MAGIC: &[u8; 8] = b"OCFILM1\0";
+const MAGIC2: &[u8; 8] = b"OCFILM2\0";
 const RESERVE: u64 = 300 << 20;
 const LONGEST: u64 = 12 * 3600;
 const WAITING: u64 = 512 << 20;
@@ -54,8 +56,10 @@ enum Msg {
 
 pub struct Setup {
     pub folder: PathBuf,
+    pub codec: VideoCodec,
     pub size: (u32, u32),
     pub fps: u32,
+    pub vps: Vec<u8>,
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
     pub info: Option<StreamInfo>,
@@ -268,12 +272,12 @@ fn entry(v: &mut Vec<u8>, kind: u32, number: u32, size: u32) {
     }
 }
 
-fn head() -> Vec<u8> {
+fn head(codec: VideoCodec) -> Vec<u8> {
     let mut v = Vec::new();
     bx(&mut v, b"ftyp", |m| {
         m.extend_from_slice(b"isom");
         u32b(m, 0x200);
-        m.extend_from_slice(b"isomiso2avc1mp41");
+        m.extend_from_slice(mp4::ftyp_brands(codec));
     });
     u32b(&mut v, 1);
     v.extend_from_slice(b"mdat");
@@ -318,7 +322,12 @@ fn pair(folder: &Path, name: &str) -> io::Result<((File, PathBuf), (File, PathBu
 
 impl Writer {
     fn new(s: Setup) -> io::Result<Writer> {
-        if s.sps.len() < 4 || s.pps.is_empty() {
+        let ready = match s.codec {
+            VideoCodec::H264 => s.sps.len() >= 4 && !s.pps.is_empty(),
+            VideoCodec::Hevc => s.sps.len() >= 15 && !s.pps.is_empty() && !s.vps.is_empty(),
+            VideoCodec::Av1 => s.sps.len() >= 4,
+        };
+        if !ready {
             return Err(io::Error::new(ErrorKind::InvalidData, "no video data"));
         }
         std::fs::create_dir_all(&s.folder)?;
@@ -328,16 +337,23 @@ impl Writer {
         let t = LocalTime::now();
         let name = format!("Recording {:04}-{:02}-{:02} {:02}-{:02}-{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second);
         let ((mut data, a), (mut list, b)) = pair(&s.folder, &name)?;
-        data.write_all(&head())?;
-        let mut v = MAGIC.to_vec();
+        data.write_all(&head(s.codec))?;
+        let mut v = if s.codec == VideoCodec::H264 { MAGIC.to_vec() } else { MAGIC2.to_vec() };
         for x in [s.fps, s.size.0, s.size.1] {
             v.extend_from_slice(&x.to_le_bytes());
         }
         for x in [t.year, t.month, 0u16, t.day, t.hour, t.minute, t.second, t.millisecond] {
             v.extend_from_slice(&x.to_le_bytes());
         }
-        let pps2 = s.info.as_ref().map_or(&[][..], |i| &i.pps);
-        for x in [&s.sps[..], &s.pps, pps2] {
+        if s.codec != VideoCodec::H264 {
+            v.extend_from_slice(&s.codec.as_id().to_le_bytes());
+        }
+        let third: &[u8] = match s.codec {
+            VideoCodec::H264 => s.info.as_ref().map_or(&[][..], |i| &i.pps),
+            VideoCodec::Hevc => &s.vps[..],
+            VideoCodec::Av1 => &[][..],
+        };
+        for x in [&s.sps[..], &s.pps[..], third] {
             v.extend_from_slice(&(x.len() as u32).to_le_bytes());
             v.extend_from_slice(x);
         }
@@ -545,6 +561,7 @@ impl Track {
 }
 
 struct Listed {
+    codec: VideoCodec,
     fps: u32,
     size: (u32, u32),
     time: LocalTime,
@@ -566,14 +583,26 @@ struct Listed {
 fn read_list(b: &[u8], limit: u64) -> Option<Listed> {
     let u32_at = |at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?));
     let u16_at = |at: usize| Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?));
-    if b.get(..8)? != MAGIC {
+    let magic = b.get(..8)?;
+    let v2 = if magic == MAGIC {
+        false
+    } else if magic == MAGIC2 {
+        true
+    } else {
         return None;
-    }
+    };
     let t = |i: usize| u16_at(20 + i * 2);
     let time = LocalTime {
         year: t(0)?, month: t(1)?, day: t(3)?, hour: t(4)?, minute: t(5)?, second: t(6)?, millisecond: t(7)?,
     };
     let mut at = 36;
+    let codec = if v2 {
+        let c = VideoCodec::from_u32(u32_at(at)?);
+        at += 4;
+        c
+    } else {
+        VideoCodec::H264
+    };
     let mut sets = [vec![], vec![], vec![]];
     for s in &mut sets {
         let n = u32_at(at)? as usize;
@@ -581,10 +610,15 @@ fn read_list(b: &[u8], limit: u64) -> Option<Listed> {
         at += 4 + n;
     }
     let mut f = Listed {
-        fps: u32_at(8)?, size: (u32_at(12)?, u32_at(16)?), time, sets, video: Track::default(), lengths: vec![], keys: vec![],
-        sound: Default::default(), track_names: Default::default(), custom_tracks: false, lead: 0, parts: None, game: None, end: head().len() as u64, read: at, unsure: vec![],
+        codec, fps: u32_at(8)?, size: (u32_at(12)?, u32_at(16)?), time, sets, video: Track::default(), lengths: vec![], keys: vec![],
+        sound: Default::default(), track_names: Default::default(), custom_tracks: false, lead: 0, parts: None, game: None, end: head(codec).len() as u64, read: at, unsure: vec![],
     };
-    if !(1..=1000).contains(&f.fps) || f.sets[0].len() < 4 || f.sets[1].is_empty() {
+    let sets_ok = match codec {
+        VideoCodec::H264 => f.sets[0].len() >= 4 && !f.sets[1].is_empty(),
+        VideoCodec::Hevc => f.sets[0].len() >= 15 && !f.sets[1].is_empty() && !f.sets[2].is_empty(),
+        VideoCodec::Av1 => f.sets[0].len() >= 4,
+    };
+    if !(1..=1000).contains(&f.fps) || !sets_ok {
         return None;
     }
     let mut before = u32::MAX;
@@ -664,7 +698,7 @@ impl Listed {
                 let mut t = if i == 0 && !self.custom_tracks { self.sound[0].cut(from as usize) } else { Track::default() };
                 while (i > 0 || self.custom_tracks) && (t.sizes.len() as u32) < from {
                     let n = (from - t.sizes.len() as u32).min(SILENT as u32);
-                    t.runs.push(((head().len() - SILENT * SILENT_FRAME.len()) as u64, n));
+                    t.runs.push(((head(self.codec).len() - SILENT * SILENT_FRAME.len()) as u64, n));
                     t.sizes.resize(t.sizes.len() + n as usize, SILENT_FRAME.len() as u32);
                 }
                 t.sizes.extend(&own.sizes);
@@ -715,9 +749,12 @@ impl Listed {
                             bx(m, b"stsd", |m| {
                                 u32b(m, 0);
                                 u32b(m, 1);
-                                let [sps, pps, pps2] = &self.sets;
-                                let pps2 = (!pps2.is_empty()).then_some(&pps2[..]);
-                                mp4::avc1(m, &mp4::VideoInfo { width: self.size.0, height: self.size.1, fps: self.fps, sps, pps, pps2 });
+                                let [sps, pps, third] = &self.sets;
+                                let pps2 = (!third.is_empty()).then_some(&third[..]);
+                                mp4::video_sample_entry(
+                                    m,
+                                    &mp4::VideoInfo { codec: self.codec, width: self.size.0, height: self.size.1, fps: self.fps, sps, pps, pps2 },
+                                );
                             });
                             bx(m, b"stts", |m| {
                                 u32b(m, 0);
@@ -796,7 +833,7 @@ fn finish(mut f: File, data: &Path, list: &Path, folder: &Path, name: &Naming, c
             if tries > 0 {
                 return Err(ErrorKind::StorageFull.into());
             }
-            if f.metadata()?.len() <= head().len() as u64 {
+            if f.metadata()?.len() <= head(VideoCodec::H264).len() as u64 {
                 drop(f);
                 let _ = std::fs::remove_file(data);
                 let _ = std::fs::remove_file(list);
@@ -943,7 +980,7 @@ fn rescue(folder: &Path, name: &Naming) -> (Vec<PathBuf>, bool) {
     for l in lists.iter().filter(|l| !l.with_extension(DATA).exists()) {
         let _ = std::fs::remove_file(l);
     }
-    for d in left.iter().filter(|d| !d.with_extension(LIST).exists() && d.metadata().map_or(false, |m| m.len() <= head().len() as u64)) {
+    for d in left.iter().filter(|d| !d.with_extension(LIST).exists() && d.metadata().map_or(false, |m| m.len() <= head(VideoCodec::H264).len() as u64)) {
         let _ = std::fs::remove_file(d);
     }
     let (mut saved, mut again) = (vec![], false);
@@ -1002,7 +1039,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let shared = Shared::new();
         let name = shared.name.lock().unwrap().clone();
-        let s = Setup { folder: dir.clone(), size: (64, 64), fps: 60, sps: vec![0x67, 0x64, 0, 42, 1], pps: vec![0x68, 1], info: None, audio: None };
+        let s = Setup { folder: dir.clone(), codec: VideoCodec::H264, size: (64, 64), fps: 60, vps: vec![], sps: vec![0x67, 0x64, 0, 42, 1], pps: vec![0x68, 1], info: None, audio: None };
         let mut w = Writer::new(s).unwrap();
         for part in 0..4 {
             for i in 0..30 {
@@ -1065,7 +1102,7 @@ mod tests {
         let shared = Shared::new();
         let sh = AudioShared::new(60, Arc::new(std::sync::atomic::AtomicU32::new(100)));
         let setup = |folder: &Path, sound: bool| Setup {
-            folder: folder.into(), size: (64, 64), fps: 60, sps: vec![0x67, 0x64, 0, 42, 1], pps: vec![0x68, 1], info: None, audio: sound.then(|| sh.clone()),
+            folder: folder.into(), codec: VideoCodec::H264, size: (64, 64), fps: 60, vps: vec![], sps: vec![0x67, 0x64, 0, 42, 1], pps: vec![0x68, 1], info: None, audio: sound.then(|| sh.clone()),
         };
         let frame = |i: u64| Frame { data: picture(100 + i as usize % 9).into(), key: i % 60 == 0, index: i };
         let files = |d: &Path, e: &str| std::fs::read_dir(d).map_or(0, |r| r.flatten().filter(|f| f.path().extension().map_or(false, |x| x == e)).count());
@@ -1107,8 +1144,8 @@ mod tests {
         let g = dir.join("crash");
         std::fs::create_dir_all(&g).unwrap();
         std::fs::write(g.join(format!("a.{LIST}")), b"x").unwrap();
-        std::fs::write(g.join(format!("b.{DATA}")), head()).unwrap();
-        std::fs::write(g.join(format!("c.{DATA}")), head()).unwrap();
+        std::fs::write(g.join(format!("b.{DATA}")), head(VideoCodec::H264)).unwrap();
+        std::fs::write(g.join(format!("c.{DATA}")), head(VideoCodec::H264)).unwrap();
         std::fs::write(g.join(format!("c.{LIST}")), [0; 4000]).unwrap();
         std::fs::write(g.join(format!("d.{DATA}")), vec![1; 100_000]).unwrap();
         assert!(rescue(&g, &name) == (vec![], false));

@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use crate::encoder::RateControl;
+use crate::encoder::{EncoderSpeed, RateControl, VideoCodec};
 use crate::settings::LocalTime;
 use crate::{audio, capture, encoder, film, h264, mp4, ring};
 use std::collections::VecDeque;
@@ -22,6 +22,8 @@ pub struct Config {
     pub clip_seconds: u32,
     pub rc: RateControl,
     pub quality: Option<u32>,
+    pub codec: VideoCodec,
+    pub speed: EncoderSpeed,
     pub height: u32,
     pub folder: PathBuf,
     pub desktop_audio: bool,
@@ -160,6 +162,16 @@ pub fn bitrate_for(w: u32, h: u32, fps: u32, quality: u32) -> u32 {
     ((w as f64 * h as f64 * fps as f64 * bits_per_pixel) as u32).max(300_000)
 }
 
+pub fn bitrate_for_codec(w: u32, h: u32, fps: u32, quality: u32, codec: VideoCodec) -> u32 {
+    let base = bitrate_for(w, h, fps, quality) as f64;
+    let mult = match codec {
+        VideoCodec::H264 => 1.0,
+        VideoCodec::Hevc => 0.78,
+        VideoCodec::Av1 => 0.68,
+    };
+    ((base * mult) as u32).max(300_000)
+}
+
 fn clip_audio(sh: &audio::AudioShared, first: u64, last: u64, fps: u32) -> Vec<mp4::AudioInfo> {
     use audio::{AAC_DELAY, FRAME, RATE};
     let d0 = first as i64 * RATE / fps as i64 + AAC_DELAY;
@@ -288,7 +300,8 @@ fn save_clip(
     let frames = ring.snapshot(clip_start);
     let fill2 = fill.cloned();
     let clip_end = n;
-    let (sps, pps) = (ring.sps.clone(), ring.pps.clone());
+    let codec = ring.codec;
+    let (vps, sps, pps) = (ring.vps.clone(), ring.sps.clone(), ring.pps.clone());
     let game = shared.game.lock().unwrap().clone();
     let (folder, name, time) = (cfg.folder.clone(), shared.name.lock().unwrap().clone(), LocalTime::now());
     let open = Open::new();
@@ -300,9 +313,17 @@ fn save_clip(
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let frames = h264::fill(frames, clip_start, clip_end, fill2.as_ref());
-        let pps2 = fill2.as_ref().map(|f| &f.pps[..]);
-        let info = mp4::VideoInfo { width: w, height: h, fps, sps: &sps, pps: &pps, pps2 };
+        let frames = if codec == VideoCodec::H264 {
+            h264::fill(frames, clip_start, clip_end, fill2.as_ref())
+        } else {
+            frames
+        };
+        let pps2 = match codec {
+            VideoCodec::H264 => fill2.as_ref().map(|f| &f.pps[..]),
+            VideoCodec::Hevc => (!vps.is_empty()).then_some(&vps[..]),
+            VideoCodec::Av1 => None,
+        };
+        let info = mp4::VideoInfo { codec, width: w, height: h, fps, sps: &sps, pps: &pps, pps2 };
         let sound = match (ash, frames.first(), frames.last()) {
             (Some(sh), Some(f0), Some(f1)) => clip_audio(&sh, f0.index, f1.index, fps),
             _ => vec![],
@@ -409,14 +430,21 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool, String> {
     let gop = fps * 2;
     let rc = match cfg.quality {
         Some(q) => {
-            let mean = bitrate_for(w, h, fps, q);
+            let mean = bitrate_for_codec(w, h, fps, q, cfg.codec);
             RateControl::PeakVbr(mean, mean + mean / 2)
         }
         None => cfg.rc,
     };
 
-    let mut enc = encoder::Encoder::new(&cap, w, h, fps, rc, gop)?;
+    let mut enc = encoder::Encoder::new(&cap, cfg.codec, cfg.speed, w, h, fps, rc, gop)?;
     crate::stamp("encoder ready");
+    let active_codec = enc.codec;
+    if active_codec != cfg.codec {
+        crate::log::note(format!(
+            "Requested {} encoder was unavailable; fell back to {} ({})",
+            cfg.codec.label(), active_codec.label(), enc.name
+        ));
+    }
 
     if let RateControl::PeakVbr(mean, _) = rc {
         println!("bitrate limit {:.1} Mbit/s, buffer limit about {:.0} MB", mean as f64 / 1e6, mean as f64 / 8e6 * cfg.clip_seconds as f64);
@@ -437,6 +465,20 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool, String> {
     };
     let disk = store.is_some();
     let mut ring = store.map_or_else(|| ring::Ring::new(frames), |s| ring::Ring::on_disk(frames, s));
+    ring.codec = active_codec;
+    if let Some(extra) = enc.extradata() {
+        match active_codec {
+            VideoCodec::Av1 => mp4::av1_extract_config(extra, &mut ring.sps),
+            VideoCodec::Hevc => {
+                let mut tmp = Vec::new();
+                let _ = mp4::annexb_to_hvcc(extra, &mut tmp, &mut ring.vps, &mut ring.sps, &mut ring.pps);
+            }
+            VideoCodec::H264 => {
+                let mut tmp = Vec::new();
+                let _ = mp4::annexb_to_avcc(extra, &mut tmp, &mut ring.sps, &mut ring.pps);
+            }
+        }
+    }
     {
         let mut s = shared.stats.lock().unwrap();
         *s = Stats {
@@ -580,14 +622,14 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool, String> {
             idle_passes = idle_passes.saturating_add(1);
         }
 
-        if !fill_checked && !ring.sps.is_empty() && !ring.pps.is_empty() {
+        if !fill_checked && ring.headers_ready() {
             fill_checked = true;
-            if enc.can_force && !cfg.no_fill {
+            if active_codec == VideoCodec::H264 && enc.can_force && !cfg.no_fill {
                 fill = h264::StreamInfo::parse(&ring.sps, &ring.pps);
             }
             cap.direct = fill.is_some() && !cfg.no_direct;
             println!("repeat frames: {}", if fill.is_some() { "on" } else { "off" });
-            if fill.is_none() && !cfg.no_fill {
+            if active_codec == VideoCodec::H264 && fill.is_none() && !cfg.no_fill {
                 crate::log::note("This encoder cannot repeat frames, so a still screen needs more work");
             }
         }
@@ -599,9 +641,16 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool, String> {
             let film = &mut film;
             let scratch = &mut scratch;
             let bytes_total = &mut bytes_total;
-            let mut sink = |data: &[u8], pts: i64| {
+            let mut sink = |data: &[u8], pts: i64, pkt_key: bool| {
                 scratch.clear();
-                let key = mp4::annexb_to_avcc(data, scratch, &mut ring.sps, &mut ring.pps);
+                let key = match active_codec {
+                    VideoCodec::H264 => mp4::annexb_to_avcc(data, scratch, &mut ring.sps, &mut ring.pps) || pkt_key,
+                    VideoCodec::Hevc => mp4::annexb_to_hvcc(data, scratch, &mut ring.vps, &mut ring.sps, &mut ring.pps) || pkt_key,
+                    VideoCodec::Av1 => mp4::av1_parse_packet(data, scratch, &mut ring.sps) || pkt_key,
+                };
+                if scratch.is_empty() {
+                    return;
+                }
                 *bytes_total += scratch.len() as u64;
                 let f = mp4::Frame { data: scratch[..].into(), key, index: pts.max(0) as u64 };
                 if let Some(x) = film {
@@ -645,8 +694,10 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool, String> {
         if want && film.is_none() && fill_checked && ring.len() > 0 {
             let s = film::Setup {
                 folder: cfg.folder.clone(),
+                codec: active_codec,
                 size: (w, h),
                 fps,
+                vps: ring.vps.clone(),
                 sps: ring.sps.clone(),
                 pps: ring.pps.clone(),
                 info: fill.clone(),

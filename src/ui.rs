@@ -198,6 +198,8 @@ enum Action {
     CustomPreset,
     SetFps(u32),
     SetHeight(u32),
+    SetCodec(u32),
+    SetEncPreset(u32),
     QualitySlider,
     KeyListen(usize),
     KeyRemove(usize),
@@ -258,6 +260,7 @@ enum Action {
     InstallUpdate,
     SearchBox,
     RenameClip(PathBuf),
+    RenameTitle(PathBuf),
 }
 
 struct Hit {
@@ -283,6 +286,7 @@ enum WorkerMsg {
     UpdateState(update::State),
     DaemonStatus(isize, u32, u32, u32, u32, Option<String>),
     Devices(Vec<screens::Screen>, Vec<(String, String)>, Vec<(String, String)>),
+    HwCaps(crate::encoder::HwCapabilities),
 }
 
 #[derive(Clone)]
@@ -298,6 +302,222 @@ struct UndoEntry {
     favs: Vec<PathBuf>,
     page: Page,
     clip: Option<PathBuf>,
+}
+
+const RENAME_FONT_SIZE: f32 = 13.0;
+
+struct RenameState {
+    path: PathBuf,
+    text: String,
+    /// Selection anchor (UTF-8 byte offset in `text`).
+    anchor: usize,
+    /// Caret / active selection end (UTF-8 byte offset in `text`).
+    cursor: usize,
+    /// Horizontal scroll offset inside the title box (logical px).
+    scroll_x: f32,
+    /// Last drawn inner text rect of the title box (logical px).
+    text_rect: R,
+    /// Last click time, position, and repeat count for double/triple-click selection.
+    last_click: Option<(Instant, (f32, f32), u8)>,
+}
+
+impl RenameState {
+    fn select_all_new(path: PathBuf, text: String) -> Self {
+        let len = text.len();
+        Self {
+            path,
+            text,
+            anchor: 0,
+            cursor: len,
+            scroll_x: 0.0,
+            text_rect: r(0.0, 0.0, 240.0, 20.0),
+            last_click: None,
+        }
+    }
+
+    fn selection(&self) -> (usize, usize) {
+        (self.anchor.min(self.cursor), self.anchor.max(self.cursor))
+    }
+
+    fn has_selection(&self) -> bool {
+        self.anchor != self.cursor
+    }
+
+    fn selected_text(&self) -> &str {
+        let (a, b) = self.selection();
+        &self.text[a..b]
+    }
+
+    fn select_all(&mut self) {
+        self.anchor = 0;
+        self.cursor = self.text.len();
+        self.scroll_x = 0.0;
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        if self.anchor == self.cursor {
+            return false;
+        }
+        let (a, b) = self.selection();
+        self.text.replace_range(a..b, "");
+        self.anchor = a;
+        self.cursor = a;
+        true
+    }
+
+    fn insert(&mut self, s: &str) {
+        let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            return;
+        }
+        self.delete_selection();
+        self.text.insert_str(self.cursor, &clean);
+        self.cursor += clean.len();
+        self.anchor = self.cursor;
+    }
+
+    fn prev_char(&self, idx: usize) -> usize {
+        self.text[..idx.min(self.text.len())]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i)
+    }
+
+    fn next_char(&self, idx: usize) -> usize {
+        let idx = idx.min(self.text.len());
+        self.text[idx..]
+            .chars()
+            .next()
+            .map_or(self.text.len(), |c| idx + c.len_utf8())
+    }
+
+    fn is_word_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    fn prev_word(&self, idx: usize) -> usize {
+        let mut i = idx.min(self.text.len());
+        while i > 0 {
+            let p = self.prev_char(i);
+            let ch = self.text[p..i].chars().next().unwrap();
+            if Self::is_word_char(ch) {
+                break;
+            }
+            i = p;
+        }
+        while i > 0 {
+            let p = self.prev_char(i);
+            let ch = self.text[p..i].chars().next().unwrap();
+            if !Self::is_word_char(ch) {
+                break;
+            }
+            i = p;
+        }
+        i
+    }
+
+    fn next_word(&self, idx: usize) -> usize {
+        let mut i = idx.min(self.text.len());
+        let len = self.text.len();
+        while i < len {
+            let ch = self.text[i..].chars().next().unwrap();
+            if Self::is_word_char(ch) {
+                break;
+            }
+            i += ch.len_utf8();
+        }
+        while i < len {
+            let ch = self.text[i..].chars().next().unwrap();
+            if !Self::is_word_char(ch) {
+                break;
+            }
+            i += ch.len_utf8();
+        }
+        i
+    }
+
+    fn word_bounds_at(&self, idx: usize) -> (usize, usize) {
+        if self.text.is_empty() {
+            return (0, 0);
+        }
+        let mut probe = idx.min(self.text.len());
+        if probe == self.text.len() {
+            probe = self.prev_char(probe);
+        }
+        let target_ch = self.text[probe..].chars().next().unwrap();
+        let kind = |c: char| -> u8 {
+            if Self::is_word_char(c) {
+                1
+            } else if c.is_whitespace() {
+                2
+            } else {
+                3
+            }
+        };
+        let want = kind(target_ch);
+        let mut start = probe;
+        while start > 0 {
+            let p = self.prev_char(start);
+            let ch = self.text[p..start].chars().next().unwrap();
+            if kind(ch) != want {
+                break;
+            }
+            start = p;
+        }
+        let mut end = self.next_char(probe);
+        while end < self.text.len() {
+            let ch = self.text[end..].chars().next().unwrap();
+            if kind(ch) != want {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        (start, end)
+    }
+
+    fn ensure_cursor_visible(&mut self, c: &Canvas) {
+        let box_w = self.text_rect.w.max(1.0);
+        let total_w = c.text_x(&self.text, self.text.len(), RENAME_FONT_SIZE, true);
+        let pad = 4.0;
+        if total_w <= box_w - pad {
+            self.scroll_x = 0.0;
+            return;
+        }
+        let cx = c.text_x(&self.text, self.cursor, RENAME_FONT_SIZE, true);
+        if cx < self.scroll_x + pad {
+            self.scroll_x = (cx - pad).max(0.0);
+        } else if cx > self.scroll_x + box_w - pad {
+            self.scroll_x = cx - (box_w - pad);
+        }
+        let max_scroll = (total_w - box_w + pad).max(0.0);
+        self.scroll_x = self.scroll_x.clamp(0.0, max_scroll);
+    }
+}
+
+fn remap_action_path(act: &mut Action, old: &Path, new: &Path) {
+    let swap = |p: &mut PathBuf| {
+        if p == old {
+            *p = new.to_path_buf();
+        }
+    };
+    match act {
+        Action::ViewClip(p)
+        | Action::EditClip(p)
+        | Action::ToggleFav(p)
+        | Action::CopyClip(p)
+        | Action::ShareDiscord(p)
+        | Action::RevealClip(p)
+        | Action::RenameClip(p)
+        | Action::RenameTitle(p)
+        | Action::CompressToggle(p)
+        | Action::CompressCopyOne(p) => swap(p),
+        Action::DeleteClips(paths) => {
+            for p in paths {
+                swap(p);
+            }
+        }
+        _ => {}
+    }
 }
 
 struct UiState {
@@ -324,7 +544,7 @@ struct UiState {
     game_filter: Option<String>,
     search: String,
     search_focus: bool,
-    renaming: Option<(PathBuf, String)>,
+    renaming: Option<RenameState>,
     editing: Option<Edit>,
     menu: Option<OpenMenu>,
     section: Section,
@@ -391,6 +611,7 @@ struct UiState {
     screens: Vec<screens::Screen>,
     out_devs: Vec<(String, String)>,
     mic_devs: Vec<(String, String)>,
+    hw_caps: Option<crate::encoder::HwCapabilities>,
     listening_key: Option<Option<usize>>, // Some(Some(i)) = clip key i, Some(None) = record key
     add_game_open: bool,
     running_apps: Vec<(String, String)>,
@@ -534,6 +755,7 @@ impl UiState {
             screens: vec![],
             out_devs: vec![],
             mic_devs: vec![],
+            hw_caps: None,
             listening_key: None,
             add_game_open: false,
             running_apps: vec![],
@@ -757,6 +979,13 @@ impl UiState {
             let md = crate::audio::devices(true);
             let _ = tx.send(WorkerMsg::Devices(sc, od, md));
         });
+        if self.hw_caps.is_none() && !cfg!(test) {
+            let tx2 = self.tx.clone();
+            std::thread::spawn(move || {
+                let caps = crate::encoder::probe_hw_capabilities();
+                let _ = tx2.send(WorkerMsg::HwCaps(caps));
+            });
+        }
     }
 
     fn rescan(&mut self) {
@@ -1035,6 +1264,9 @@ impl UiState {
                     self.screens = sc;
                     self.out_devs = od;
                     self.mic_devs = md;
+                }
+                WorkerMsg::HwCaps(caps) => {
+                    self.hw_caps = Some(caps);
                 }
             }
         }
@@ -1317,6 +1549,9 @@ impl UiState {
                         for (orig, _) in &pairs {
                             self.favorites.remove(orig);
                             self.selected.remove(orig);
+                            if self.renaming.as_ref().is_some_and(|r| &r.path == orig) {
+                                self.renaming = None;
+                            }
                         }
                         self.save_favorites();
                         if was_clip.as_ref().map_or(false, |c| pairs.iter().any(|(o, _)| o == c)) {
@@ -1452,6 +1687,14 @@ impl UiState {
             Action::SetHeight(h) => {
                 self.settings.height = h;
                 self.settings.remember_custom_preset();
+                self.save_settings();
+            }
+            Action::SetCodec(c) => {
+                self.settings.codec = c.min(2);
+                self.save_settings();
+            }
+            Action::SetEncPreset(p) => {
+                self.settings.enc_preset = p.min(2);
                 self.save_settings();
             }
             Action::KeyListen(i) => self.listening_key = Some(Some(i)),
@@ -1672,9 +1915,17 @@ impl UiState {
             }
             Action::SearchBox => self.search_focus = true,
             Action::RenameClip(p) => {
+                if let Some(ref mut ren) = self.renaming {
+                    if ren.path == p {
+                        ren.select_all();
+                        return;
+                    }
+                }
+                self.commit_rename();
                 let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                self.renaming = Some((p, stem));
+                self.renaming = Some(RenameState::select_all_new(p, stem));
             }
+            Action::RenameTitle(_) => {}
             Action::SetScreen(id) => {
                 self.settings.screen = id;
                 self.save_settings();
@@ -1710,7 +1961,7 @@ impl UiState {
             | Action::MicVolSlider
             | Action::KeyLengthSlider(_) => CursorIcon::EwResize,
             Action::DragGain | Action::ScrollBarLib | Action::ScrollBarSet | Action::ScrollBarCompress => CursorIcon::NsResize,
-            Action::SearchBox => CursorIcon::Text,
+            Action::SearchBox | Action::RenameTitle(_) => CursorIcon::Text,
             _ => CursorIcon::Pointer,
         };
         self.hit_ex(rect, action, cursor, None)
@@ -2127,9 +2378,16 @@ impl UiState {
 
             let card = r(cx, cy, cw, ch);
             let is_sel = self.selected.contains(&clip_path);
-            let hov = self.hit(card, Action::ViewClip(clip_path.clone()));
-            let down = self.is_pressed(card) && hov;
-            let h = self.mo.on(("card", &clip_path), hov, 16.0);
+            let is_renaming = self.renaming.as_ref().is_some_and(|ren| ren.path == clip_path);
+            let card_top = r(card.x, card.y, card.w, th + 5.0);
+            let title_hit = r(card.x + 6.0, card.y + th + 5.0, cw - 12.0, 22.0);
+            let card_bot = r(card.x, card.y + th + 27.0, card.w, (ch - (th + 27.0)).max(0.0));
+            let _ = self.hit(card_top, Action::ViewClip(clip_path.clone()));
+            let _ = self.hit(card_bot, Action::ViewClip(clip_path.clone()));
+            let thov = self.hit_ex(title_hit, Action::RenameTitle(clip_path.clone()), CursorIcon::Text, None);
+            let hov = self.hit_clip.map_or(true, |cl| cl.has(self.mouse.0, self.mouse.1)) && card.has(self.mouse.0, self.mouse.1);
+            let down = hov && self.pressed.as_ref().is_some_and(|(_, act)| matches!(act, Action::ViewClip(p) if p == &clip_path));
+            let h = self.mo.on(("card", &clip_path), hov || is_renaming, 16.0);
             let p = self.mo.on(("cardp", &clip_path), down, 9.0);
 
             // Subtle arrival glow for newly auto-detected clips (fades gently over 3 seconds)
@@ -2227,12 +2485,40 @@ impl UiState {
                 }
             }
 
-            let title = if let Some((ref rp, ref rtxt)) = self.renaming {
-                if rp == &clip_path { format!("{rtxt}|") } else { clip_name }
+            let title_r = r(dcard.x + 6.0, dcard.y + th + 5.0, cw - 12.0, 22.0);
+            let title_text_r = r(title_r.x + 4.0, title_r.y + 1.0, title_r.w - 8.0, 20.0);
+            if is_renaming {
+                let ren_draw = self.renaming.as_mut().map(|ren| {
+                    ren.text_rect = title_text_r;
+                    (ren.text.clone(), ren.selection(), ren.cursor, ren.scroll_x)
+                });
+                if let Some((rtxt, (s0, s1), cur, scroll_x)) = ren_draw {
+                    c.fill(title_r, 5.0, WELL);
+                    c.ring(title_r.grow(-0.5), 4.5, wa(0.55), 1.0);
+                    let inner_clip = r(title_r.x + 2.0, title_r.y + 1.0, title_r.w - 4.0, title_r.h - 2.0).intersect(grid);
+                    if inner_clip.w > 1.0 && inner_clip.h > 1.0 {
+                        c.set_clip(Some(inner_clip));
+                        if s0 != s1 {
+                            let x0 = title_text_r.x - scroll_x + c.text_x(&rtxt, s0, RENAME_FONT_SIZE, true);
+                            let x1 = title_text_r.x - scroll_x + c.text_x(&rtxt, s1, RENAME_FONT_SIZE, true);
+                            c.fill(r(x0 - 1.0, title_r.y + 3.0, (x1 - x0 + 2.0).max(2.0), title_r.h - 6.0), 3.0, C(0x3d6fb5, 0.80));
+                        }
+                        let total_w = c.text_x(&rtxt, rtxt.len(), RENAME_FONT_SIZE, true);
+                        c.text(&rtxt, r(title_text_r.x - scroll_x, title_text_r.y, total_w + 16.0, title_text_r.h), RENAME_FONT_SIZE, true, Al::L, WHITE);
+                        if s0 == s1 {
+                            let cx_caret = title_text_r.x - scroll_x + c.text_x(&rtxt, cur, RENAME_FONT_SIZE, true);
+                            c.fill(r(cx_caret, title_r.y + 3.5, 1.5, title_r.h - 7.0), 0.5, WHITE);
+                        }
+                        c.set_clip(Some(grid));
+                    }
+                }
             } else {
-                clip_name
-            };
-            c.text(&title, r(dcard.x + 10.0, dcard.y + th + 6.0, cw - 20.0, 20.0), 13.0, true, Al::L, mix(TEXT, WHITE, h));
+                let th_anim = self.mo.on(("titleh", &clip_path), thov, 14.0);
+                if th_anim > 0.02 {
+                    c.fill(title_r, 5.0, wa(0.06 * th_anim));
+                }
+                c.text(&clip_name, title_text_r, RENAME_FONT_SIZE, true, Al::L, mix(TEXT, WHITE, h.max(th_anim)));
+            }
             let sub = format!("{} · {}", clip_game.as_deref().unwrap_or(games::DESKTOP), size_name(clip_bytes));
             c.text(&sub, r(dcard.x + 10.0, dcard.y + th + 26.0, cw - 20.0, 18.0), 11.5, false, Al::L, SUB);
         }
@@ -2606,8 +2892,116 @@ impl UiState {
         }
     }
 
-    fn apply_drag(&mut self, mx: f32, my: f32) {
+    fn commit_rename(&mut self) -> Option<(PathBuf, PathBuf)> {
+        let ren = self.renaming.take()?;
+        let clean = settings::file_name(&ren.text);
+        if clean.is_empty() {
+            return None;
+        }
+        let ext = ren.path.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+        let dst = ren.path.with_file_name(format!("{clean}.{ext}"));
+        if dst == ren.path {
+            return None;
+        }
+        if dst.exists() {
+            self.notify("A clip with that name already exists", true);
+            return None;
+        }
+        if std::fs::rename(&ren.path, &dst).is_ok() {
+            if self.favorites.remove(&ren.path) {
+                self.favorites.insert(dst.clone());
+                self.save_favorites();
+            }
+            if self.selected.remove(&ren.path) {
+                self.selected.insert(dst.clone());
+            }
+            if let Some(th) = self.thumbs.remove(&ren.path) {
+                self.thumbs.insert(dst.clone(), th);
+            }
+            self.rescan();
+            self.notify("Clip renamed", false);
+            Some((ren.path, dst))
+        } else {
+            None
+        }
+    }
+
+    fn begin_title_click(&mut self, path: PathBuf, text_rect: R, mx: f32, my: f32, canvas: &Canvas) -> bool {
+        let already_same = self.renaming.as_ref().is_some_and(|r| r.path == path);
+        if self.mods.control_key() && !already_same {
+            self.commit_rename();
+            if !self.selected.remove(&path) {
+                self.selected.insert(path);
+            }
+            return false;
+        }
+        if !already_same {
+            self.commit_rename();
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let idx = canvas.text_index_at(&stem, mx - text_rect.x, RENAME_FONT_SIZE, true);
+            let mut ren = RenameState {
+                path,
+                text: stem,
+                anchor: idx,
+                cursor: idx,
+                scroll_x: 0.0,
+                text_rect,
+                last_click: Some((Instant::now(), (mx, my), 1)),
+            };
+            ren.ensure_cursor_visible(canvas);
+            self.renaming = Some(ren);
+            return true;
+        }
+        let shift = self.mods.shift_key();
+        let Some(ren) = self.renaming.as_mut() else { return false };
+        ren.text_rect = text_rect;
+        let idx = canvas.text_index_at(&ren.text, mx - ren.text_rect.x + ren.scroll_x, RENAME_FONT_SIZE, true);
+        let now = Instant::now();
+        let clicks = match ren.last_click {
+            Some((t, (lx, ly), count))
+                if now.duration_since(t) <= Duration::from_millis(400)
+                    && (mx - lx).hypot(my - ly) <= 6.0 =>
+            {
+                if count >= 3 { 1 } else { count + 1 }
+            }
+            _ => 1,
+        };
+        ren.last_click = Some((now, (mx, my), clicks));
+        match clicks {
+            2 => {
+                let (a, b) = ren.word_bounds_at(idx);
+                ren.anchor = a;
+                ren.cursor = b;
+                ren.ensure_cursor_visible(canvas);
+                false
+            }
+            3 => {
+                ren.select_all();
+                false
+            }
+            _ => {
+                if shift {
+                    ren.cursor = idx;
+                } else {
+                    ren.anchor = idx;
+                    ren.cursor = idx;
+                }
+                ren.ensure_cursor_visible(canvas);
+                true
+            }
+        }
+    }
+
+    fn apply_drag(&mut self, mx: f32, my: f32, canvas: &Canvas) {
         let Some(ref d) = self.dragging.clone() else { return };
+        if let Action::RenameTitle(_) = d {
+            if let Some(ref mut ren) = self.renaming {
+                let rel_x = mx - ren.text_rect.x + ren.scroll_x;
+                ren.cursor = canvas.text_index_at(&ren.text, rel_x, RENAME_FONT_SIZE, true);
+                ren.ensure_cursor_visible(canvas);
+            }
+            return;
+        }
         let b = self.drag_bar;
         let frac = ((mx - b.x) / b.w.max(1.0)).clamp(0.0, 1.0) as f64;
         match d {
@@ -2684,6 +3078,133 @@ impl UiState {
         }
     }
 
+    fn rename_key(&mut self, key: &WKey, canvas: &Canvas) -> bool {
+        if self.renaming.is_none() {
+            return false;
+        }
+        let ctrl = self.mods.control_key();
+        let shift = self.mods.shift_key();
+        let alt = self.mods.alt_key();
+        let sup = self.mods.super_key();
+        match key {
+            WKey::Named(NamedKey::Escape) => {
+                self.renaming = None;
+            }
+            WKey::Named(NamedKey::Enter) => {
+                self.commit_rename();
+            }
+            WKey::Named(NamedKey::Backspace) => {
+                if let Some(ren) = self.renaming.as_mut() {
+                    if !ren.delete_selection() && ren.cursor > 0 {
+                        let prev = if ctrl { ren.prev_word(ren.cursor) } else { ren.prev_char(ren.cursor) };
+                        ren.text.replace_range(prev..ren.cursor, "");
+                        ren.cursor = prev;
+                        ren.anchor = prev;
+                    }
+                    ren.ensure_cursor_visible(canvas);
+                }
+            }
+            WKey::Named(NamedKey::Delete) => {
+                if let Some(ren) = self.renaming.as_mut() {
+                    if !ren.delete_selection() && ren.cursor < ren.text.len() {
+                        let next = if ctrl { ren.next_word(ren.cursor) } else { ren.next_char(ren.cursor) };
+                        ren.text.replace_range(ren.cursor..next, "");
+                        ren.anchor = ren.cursor;
+                    }
+                    ren.ensure_cursor_visible(canvas);
+                }
+            }
+            WKey::Named(NamedKey::ArrowLeft) => {
+                if let Some(ren) = self.renaming.as_mut() {
+                    if shift {
+                        ren.cursor = if ctrl { ren.prev_word(ren.cursor) } else { ren.prev_char(ren.cursor) };
+                    } else if ren.has_selection() {
+                        let (a, _) = ren.selection();
+                        ren.anchor = a;
+                        ren.cursor = a;
+                    } else {
+                        ren.cursor = if ctrl { ren.prev_word(ren.cursor) } else { ren.prev_char(ren.cursor) };
+                        ren.anchor = ren.cursor;
+                    }
+                    ren.ensure_cursor_visible(canvas);
+                }
+            }
+            WKey::Named(NamedKey::ArrowRight) => {
+                if let Some(ren) = self.renaming.as_mut() {
+                    if shift {
+                        ren.cursor = if ctrl { ren.next_word(ren.cursor) } else { ren.next_char(ren.cursor) };
+                    } else if ren.has_selection() {
+                        let (_, b) = ren.selection();
+                        ren.anchor = b;
+                        ren.cursor = b;
+                    } else {
+                        ren.cursor = if ctrl { ren.next_word(ren.cursor) } else { ren.next_char(ren.cursor) };
+                        ren.anchor = ren.cursor;
+                    }
+                    ren.ensure_cursor_visible(canvas);
+                }
+            }
+            WKey::Named(NamedKey::Home) => {
+                if let Some(ren) = self.renaming.as_mut() {
+                    ren.cursor = 0;
+                    if !shift {
+                        ren.anchor = 0;
+                    }
+                    ren.ensure_cursor_visible(canvas);
+                }
+            }
+            WKey::Named(NamedKey::End) => {
+                if let Some(ren) = self.renaming.as_mut() {
+                    ren.cursor = ren.text.len();
+                    if !shift {
+                        ren.anchor = ren.cursor;
+                    }
+                    ren.ensure_cursor_visible(canvas);
+                }
+            }
+            WKey::Named(NamedKey::Space) if !ctrl && !alt && !sup => {
+                if let Some(ren) = self.renaming.as_mut() {
+                    ren.insert(" ");
+                    ren.ensure_cursor_visible(canvas);
+                }
+            }
+            WKey::Character(s) if ctrl && !alt && !sup => {
+                if let Some(ren) = self.renaming.as_mut() {
+                    match s.as_str().to_lowercase().as_str() {
+                        "a" => ren.select_all(),
+                        "c" => {
+                            if ren.has_selection() {
+                                media::copy_text_to_clipboard(ren.selected_text());
+                            }
+                        }
+                        "x" => {
+                            if ren.has_selection() {
+                                media::copy_text_to_clipboard(ren.selected_text());
+                                ren.delete_selection();
+                                ren.ensure_cursor_visible(canvas);
+                            }
+                        }
+                        "v" => {
+                            if let Some(clip) = media::paste_text_from_clipboard() {
+                                ren.insert(&clip);
+                                ren.ensure_cursor_visible(canvas);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WKey::Character(s) if !ctrl && !alt && !sup => {
+                if let Some(ren) = self.renaming.as_mut() {
+                    ren.insert(s.as_str());
+                    ren.ensure_cursor_visible(canvas);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
     fn handle_key(&mut self, ev: &KeyEvent, canvas: &Canvas) {
         if ev.state != ElementState::Pressed {
             return;
@@ -2710,39 +3231,7 @@ impl UiState {
         }
 
         // Inline clip rename
-        if let Some((path, mut text)) = self.renaming.take() {
-            match &ev.logical_key {
-                WKey::Named(NamedKey::Escape) => {}
-                WKey::Named(NamedKey::Enter) => {
-                    let clean = settings::file_name(&text);
-                    if !clean.is_empty() {
-                        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
-                        let dst = path.with_file_name(format!("{clean}.{ext}"));
-                        if dst != path && !dst.exists() && std::fs::rename(&path, &dst).is_ok() {
-                            if self.favorites.remove(&path) {
-                                self.favorites.insert(dst.clone());
-                                self.save_favorites();
-                            }
-                            if self.selected.remove(&path) {
-                                self.selected.insert(dst);
-                            }
-                            self.rescan();
-                            self.notify("Clip renamed", false);
-                        }
-                    }
-                }
-                WKey::Named(NamedKey::Backspace) => {
-                    text.pop();
-                    self.renaming = Some((path, text));
-                }
-                WKey::Character(s) if !self.mods.control_key() => {
-                    text.push_str(s.as_str());
-                    self.renaming = Some((path, text));
-                }
-                _ => {
-                    self.renaming = Some((path, text));
-                }
-            }
+        if self.rename_key(&ev.logical_key, canvas) {
             return;
         }
 
@@ -3085,7 +3574,7 @@ impl ApplicationHandler for UiApp {
                 let (mx, my) = (position.x as f32 / self.state.scale, position.y as f32 / self.state.scale);
                 self.state.mouse = (mx, my);
                 if self.state.dragging.is_some() {
-                    self.state.apply_drag(mx, my);
+                    self.state.apply_drag(mx, my, &self.canvas);
                     self.dirty = true;
                 } else {
                     // Only redraw on hover when the hovered hit target actually changed (saves 100% idle mouse CPU)
@@ -3152,9 +3641,26 @@ impl ApplicationHandler for UiApp {
                         self.state.search_focus = false;
                         self.state.commit_edit();
                         // Check topmost matching hit rect
-                        let hit = self.state.hits.iter().rev().find(|h| h.rect.has(mx, my)).map(|h| (h.rect, h.action.clone()));
+                        let mut hit = self.state.hits.iter().rev().find(|h| h.rect.has(mx, my)).map(|h| (h.rect, h.action.clone()));
+                        let same_rename_hit = match (&self.state.renaming, &hit) {
+                            (Some(ren), Some((_, Action::RenameTitle(p))))
+                            | (Some(ren), Some((_, Action::RenameClip(p)))) => &ren.path == p,
+                            _ => false,
+                        };
+                        if !same_rename_hit {
+                            if let Some((old, new)) = self.state.commit_rename() {
+                                if let Some((_, ref mut act)) = hit {
+                                    remap_action_path(act, &old, &new);
+                                }
+                            }
+                        }
                         if let Some((rect, act)) = hit {
-                            if matches!(
+                            if let Action::RenameTitle(p) = act {
+                                let text_r = r(rect.x + 4.0, rect.y + 1.0, (rect.w - 8.0).max(1.0), 20.0);
+                                if self.state.begin_title_click(p.clone(), text_r, mx, my, &self.canvas) {
+                                    self.state.dragging = Some(Action::RenameTitle(p));
+                                }
+                            } else if matches!(
                                 act,
                                 Action::SeekBar
                                     | Action::DragTrimA
@@ -3177,7 +3683,7 @@ impl ApplicationHandler for UiApp {
                                     self.state.drag_bar = self.state.track;
                                 }
                                 self.state.dragging = Some(act);
-                                self.state.apply_drag(mx, my);
+                                self.state.apply_drag(mx, my, &self.canvas);
                             } else {
                                 // Record pressed button for tactile feedback; trigger on release inside bounds
                                 self.state.pressed = Some((rect, act));
@@ -3846,5 +4352,72 @@ mod tests {
         if !cfg!(debug_assertions) {
             assert!(ms_per_frame < 16.0, "Animations too slow for 60fps: {ms_per_frame:.2} ms/frame ({fps:.1} Hz)");
         }
+    }
+
+    #[test]
+    fn rename_selects_all_and_drag_selects_title() {
+        let mut canvas = Canvas::new(1280, 773, 1.0);
+        let mut st = UiState::new(false, true);
+        st.resize(1280, 773, 1.0);
+        st.page = Page::Library;
+        let path = PathBuf::from("/tmp/Quantize Ace Clip.mp4");
+        st.clips = vec![Clip {
+            path: path.clone(),
+            time: std::time::SystemTime::UNIX_EPOCH,
+            bytes: 10_000_000,
+            len: Some(15.0),
+            game: Some("CS2".into()),
+            kind: media::ClipKind::Raw,
+        }];
+        st.draw(&mut canvas);
+
+        // 1. Clicking Rename automatically highlights the entire filename stem.
+        st.execute(Action::RenameClip(path.clone()), &canvas);
+        {
+            let ren = st.renaming.as_ref().expect("rename mode active");
+            assert_eq!(ren.text, "Quantize Ace Clip");
+            assert_eq!(ren.selection(), (0, "Quantize Ace Clip".len()));
+            assert_eq!(ren.selected_text(), "Quantize Ace Clip");
+        }
+        // Typing replaces the entire highlighted name; Space inserts a space.
+        assert!(st.rename_key(&WKey::Character("My".into()), &canvas));
+        assert!(st.rename_key(&WKey::Named(NamedKey::Space), &canvas));
+        assert!(st.rename_key(&WKey::Character("Clutch".into()), &canvas));
+        assert_eq!(st.renaming.as_ref().unwrap().text, "My Clutch");
+        // Escape cancels rename.
+        assert!(st.rename_key(&WKey::Named(NamedKey::Escape), &canvas));
+        assert!(st.renaming.is_none());
+
+        // 2. Drag-clicking directly on the clip title selects that substring to edit.
+        st.draw(&mut canvas);
+        let title_hit = st.hits.iter().rev().find(|h| h.action == Action::RenameTitle(path.clone())).expect("title hit rect");
+        assert_eq!(title_hit.cursor, CursorIcon::Text);
+        let text_r = r(title_hit.rect.x + 4.0, title_hit.rect.y + 1.0, (title_hit.rect.w - 8.0).max(1.0), 20.0);
+        let stem = "Quantize Ace Clip";
+        let start_x = text_r.x + canvas.text_x(stem, "Quantize ".len(), RENAME_FONT_SIZE, true);
+        let end_x = text_r.x + canvas.text_x(stem, "Quantize Ace".len(), RENAME_FONT_SIZE, true);
+        let mid_y = text_r.y + text_r.h * 0.5;
+        assert!(st.begin_title_click(path.clone(), text_r, start_x, mid_y, &canvas));
+        st.dragging = Some(Action::RenameTitle(path.clone()));
+        st.apply_drag(end_x, mid_y, &canvas);
+        st.dragging = None;
+        {
+            let ren = st.renaming.as_ref().expect("drag-click entered rename mode");
+            assert_eq!(ren.selected_text(), "Ace");
+        }
+        // Typing replaces only the dragged selection ("Ace" -> "4K").
+        assert!(st.rename_key(&WKey::Character("4K".into()), &canvas));
+        assert_eq!(st.renaming.as_ref().unwrap().text, "Quantize 4K Clip");
+
+        // 3. Double-clicking inside the title selects a word; triple-clicking selects all.
+        let click_x = text_r.x + canvas.text_x("Quantize 4K Clip", 2, RENAME_FONT_SIZE, true);
+        assert!(st.begin_title_click(path.clone(), text_r, click_x, mid_y, &canvas));
+        assert!(!st.begin_title_click(path.clone(), text_r, click_x, mid_y, &canvas));
+        assert_eq!(st.renaming.as_ref().unwrap().selected_text(), "Quantize");
+        assert!(!st.begin_title_click(path.clone(), text_r, click_x, mid_y, &canvas));
+        assert_eq!(st.renaming.as_ref().unwrap().selection(), (0, "Quantize 4K Clip".len()));
+
+        // Drawing while renaming with a selection must succeed cleanly without panicking.
+        st.draw(&mut canvas);
     }
 }
