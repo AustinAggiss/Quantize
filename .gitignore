@@ -1,0 +1,10 @@
+/target/
+/dist/
+**/*.rs.bk
+*.AppImage
+*.part
+openclip-log.txt
+openclip-favorites.txt
+openclip-covers.txt
+openclip-games.txt
+openclip.ini

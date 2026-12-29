@@ -1,0 +1,103 @@
+#version 450
+
+// Zero-copy GPU BGRA/RGBA -> NV12 color conversion + 4-tap area downscaling.
+// Direct compute-shader port of OpenClip's src/shaders/convert.hlsl.
+// Each invocation processes a 4x2 output pixel block:
+//   - Writes 8 luma (Y) samples as 2 coalesced uint32 writes
+//   - Writes 2 chroma (UV) pairs as 1 coalesced uint32 write
+// Supports >4096px ultrawide and arbitrary even output dimensions.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D src_tex;
+layout(set = 0, binding = 1, std430) writeonly buffer OutNv12 {
+    uint words[];
+} out_nv12;
+
+layout(push_constant) uniform Params {
+    uint dst_w;
+    uint dst_h;
+    uint y_stride;   // multiple of 4
+    uint uv_offset;  // in bytes, multiple of 4 (= y_stride * dst_h)
+    float taps_x;    // 0.0 when 1:1, else 0.25 / dst_w
+    float taps_y;    // 0.0 when 1:1, else 0.25 / dst_h
+    uint swap_rb;    // 1 if source view is RGBA (needs R/B swap if sampler didn't), 0 for standard RGB order
+    uint _pad;
+} p;
+
+// BT.709 limited range (16..235 Y, 16..240 UV), matching OpenClip convert.hlsl
+const vec3 K = vec3(0.2126, 0.7152, 0.0722);
+
+vec3 sample_rgb(vec2 uv) {
+    vec3 c;
+    if (p.taps_x == 0.0) {
+        c = textureLod(src_tex, uv, 0.0).rgb;
+    } else {
+        vec2 t = vec2(p.taps_x, p.taps_y);
+        vec2 d = vec2(p.taps_x, -p.taps_y);
+        c = (textureLod(src_tex, uv + t, 0.0).rgb
+           + textureLod(src_tex, uv - t, 0.0).rgb
+           + textureLod(src_tex, uv + d, 0.0).rgb
+           + textureLod(src_tex, uv - d, 0.0).rgb) * 0.25;
+    }
+    if (p.swap_rb != 0u) {
+        c = c.bgr;
+    }
+    return clamp(c, 0.0, 1.0);
+}
+
+uint luma(vec3 c) {
+    float y = dot(c, K) * 219.0 + 16.0;
+    return uint(clamp(round(y), 0.0, 255.0));
+}
+
+uvec2 chroma(vec3 c) {
+    float y = dot(c, K);
+    float u = ((c.b - y) / 1.8556) * 224.0 + 128.0;
+    float v = ((c.r - y) / 1.5748) * 224.0 + 128.0;
+    return uvec2(uint(clamp(round(u), 0.0, 255.0)), uint(clamp(round(v), 0.0, 255.0)));
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x * 4u;
+    uint by = gl_GlobalInvocationID.y * 2u;
+    if (bx >= p.dst_w || by >= p.dst_h) {
+        return;
+    }
+
+    vec2 inv = vec2(1.0 / float(p.dst_w), 1.0 / float(p.dst_h));
+    float y0 = (float(by) + 0.5) * inv.y;
+    float y1 = (float(min(by + 1u, p.dst_h - 1u)) + 0.5) * inv.y;
+
+    float x0 = (float(bx) + 0.5) * inv.x;
+    float x1 = (float(min(bx + 1u, p.dst_w - 1u)) + 0.5) * inv.x;
+    float x2 = (float(min(bx + 2u, p.dst_w - 1u)) + 0.5) * inv.x;
+    float x3 = (float(min(bx + 3u, p.dst_w - 1u)) + 0.5) * inv.x;
+
+    vec3 c00 = sample_rgb(vec2(x0, y0));
+    vec3 c10 = sample_rgb(vec2(x1, y0));
+    vec3 c20 = sample_rgb(vec2(x2, y0));
+    vec3 c30 = sample_rgb(vec2(x3, y0));
+
+    vec3 c01 = sample_rgb(vec2(x0, y1));
+    vec3 c11 = sample_rgb(vec2(x1, y1));
+    vec3 c21 = sample_rgb(vec2(x2, y1));
+    vec3 c31 = sample_rgb(vec2(x3, y1));
+
+    uint y_word0 = luma(c00) | (luma(c10) << 8u) | (luma(c20) << 16u) | (luma(c30) << 24u);
+    uint y_word1 = luma(c01) | (luma(c11) << 8u) | (luma(c21) << 16u) | (luma(c31) << 24u);
+
+    uint stride_words = p.y_stride >> 2u;
+    uint word_x = bx >> 2u;
+    out_nv12.words[by * stride_words + word_x] = y_word0;
+    if (by + 1u < p.dst_h) {
+        out_nv12.words[(by + 1u) * stride_words + word_x] = y_word1;
+    }
+
+    uvec2 uv0 = chroma((c00 + c10 + c01 + c11) * 0.25);
+    uvec2 uv1 = chroma((c20 + c30 + c21 + c31) * 0.25);
+    uint uv_word = uv0.x | (uv0.y << 8u) | (uv1.x << 16u) | (uv1.y << 24u);
+
+    uint uv_base_words = p.uv_offset >> 2u;
+    out_nv12.words[uv_base_words + (by >> 1u) * stride_words + word_x] = uv_word;
+}

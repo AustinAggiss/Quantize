@@ -1,0 +1,504 @@
+//! Multi-track PipeWire audio capture (48 kHz stereo) + 160 kbps AAC-LC encoding.
+//!
+//! Track 1 ("OpenClip"): Full mix (desktop + mic at `mic_volume` 0-200%) for universal playback.
+//! Alternate tracks ("Game", "Voice", "Microphone"): Emitted whenever >=2 individual tracks
+//! contain non-silent audio. Voice chat apps are separated via PipeWire's node graph.
+//!
+//! Sync rule: Timestamp-anchored to `CLOCK_MONOTONIC` relative to video frame 0.
+//! Silent gaps stay silent (zero A/V drift across silence or hotplug).
+
+#![allow(dead_code)]
+
+use std::collections::VecDeque;
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int, c_void};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const RATE: i64 = 48000;
+/// Samples in one AAC frame.
+pub const FRAME: i64 = 1024;
+pub const AAC_DELAY: i64 = 0;
+pub const AAC_BITRATE: u32 = 160_000;
+/// One AAC-LC stereo frame that decodes to silence.
+pub const SILENT_FRAME: [u8; 9] = [0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80];
+const SILENT_BEFORE_SKIP: u32 = 4;
+
+pub const PARTS: [&str; 3] = ["Game", "Voice", "Microphone"];
+
+#[repr(C)]
+struct OcAacOpaque {
+    _private: [u8; 0],
+}
+#[repr(C)]
+struct OcAudioCapOpaque {
+    _private: [u8; 0],
+}
+
+type OcAacCb = extern "C" fn(data: *const u8, size: c_int, userdata: *mut c_void);
+type OcDevCb = extern "C" fn(id: *const c_char, desc: *const c_char, userdata: *mut c_void);
+type OcAudioPktCb = extern "C" fn(lane: c_int, ts_ns: i64, pcm: *const i16, frames: c_int, userdata: *mut c_void);
+
+extern "C" {
+    fn oc_aac_open(bitrate: u32) -> *mut OcAacOpaque;
+    fn oc_aac_encode(a: *mut OcAacOpaque, pcm: *const i16, samples: c_int, cb: OcAacCb, userdata: *mut c_void) -> c_int;
+    fn oc_aac_close(a: *mut OcAacOpaque);
+
+    fn oc_audio_list_devices(want_mic: c_int, cb: OcDevCb, userdata: *mut c_void);
+    fn oc_audio_open(
+        want_desktop: c_int,
+        desktop_dev: *const c_char,
+        want_mic: c_int,
+        mic_dev: *const c_char,
+        cb: OcAudioPktCb,
+        userdata: *mut c_void,
+    ) -> *mut OcAudioCapOpaque;
+    fn oc_audio_has_voice(cap: *mut OcAudioCapOpaque) -> c_int;
+    fn oc_audio_close(cap: *mut OcAudioCapOpaque);
+}
+
+/// The last seconds of AAC frames. Frame k has the number `first + position`.
+pub struct AudioRing {
+    frames: VecDeque<Arc<[u8]>>,
+    pub first: u64,
+    max: usize,
+}
+
+impl AudioRing {
+    pub fn twin(&self, same: bool) -> AudioRing {
+        let silent: Arc<[u8]> = Arc::from(&SILENT_FRAME[..]);
+        let frames = if same { self.frames.clone() } else { self.frames.iter().map(|_| silent.clone()).collect() };
+        AudioRing { frames, first: self.first, max: self.max }
+    }
+
+    pub fn fill(&mut self, end: u64) {
+        while self.end() < end {
+            self.push(Arc::from(&SILENT_FRAME[..]));
+        }
+    }
+
+    pub fn push(&mut self, f: Arc<[u8]>) {
+        self.frames.push_back(f);
+        if self.frames.len() > self.max {
+            self.frames.pop_front();
+            self.first += 1;
+        }
+    }
+
+    pub fn end(&self) -> u64 {
+        self.first + self.frames.len() as u64
+    }
+
+    pub fn range(&self, from: u64, to: u64) -> (u64, Vec<Arc<[u8]>>) {
+        let a = from.max(self.first);
+        let b = to.min(self.end());
+        if b <= a {
+            return (a, Vec::new());
+        }
+        (a, self.frames.range((a - self.first) as usize..(b - self.first) as usize).cloned().collect())
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.frames.iter().map(|f| f.len()).sum()
+    }
+}
+
+pub struct AudioShared {
+    pub rings: Mutex<Vec<AudioRing>>,
+    pub quit: AtomicBool,
+    pub resyncs: AtomicU32,
+    pub late: AtomicU32,
+    pub opens: AtomicU32,
+    waker: Mutex<Option<std::thread::Thread>>,
+    pub devices: Mutex<[String; 2]>,
+    mic_volume: Arc<AtomicU32>,
+}
+
+impl AudioShared {
+    pub fn new(seconds: u32, mic_volume: Arc<AtomicU32>) -> Arc<Self> {
+        Arc::new(AudioShared {
+            rings: Mutex::new(vec![AudioRing {
+                frames: VecDeque::new(),
+                first: 0,
+                max: (seconds as i64 * RATE / FRAME + 2) as usize,
+            }]),
+            quit: AtomicBool::new(false),
+            resyncs: AtomicU32::new(0),
+            late: AtomicU32::new(0),
+            opens: AtomicU32::new(0),
+            waker: Mutex::new(None),
+            devices: Default::default(),
+            mic_volume,
+        })
+    }
+
+    pub fn wake(&self) {
+        if let Some(t) = self.waker.lock().unwrap().as_ref() {
+            t.unpark();
+        }
+    }
+}
+
+/// One second of the sound of one source, addressed by absolute sample position.
+struct Lane {
+    buf: Vec<i16>,
+    sound_end: i64,
+    flushed: i64,
+    next: i64,
+    floor: i64,
+}
+
+impl Lane {
+    fn new(flushed: i64) -> Self {
+        Lane { buf: vec![0; RATE as usize * 2], sound_end: 0, flushed, next: i64::MIN / 2, floor: 0 }
+    }
+
+    fn packet(&mut self, at: i64, frames: i64, data: Option<&[i16]>, sh: &AudioShared) {
+        if (at - self.next).abs() > RATE / 50 {
+            self.next = at;
+            sh.resyncs.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(d) = data {
+            if !self.add(self.next, d) {
+                sh.late.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.next += frames;
+    }
+
+    fn add(&mut self, pos: i64, data: &[i16]) -> bool {
+        let mut all = true;
+        for (i, s) in data.chunks_exact(2).enumerate() {
+            let p = pos + i as i64;
+            if p < self.floor {
+                continue;
+            }
+            if p < self.flushed || p >= self.flushed + RATE {
+                all = false;
+                continue;
+            }
+            if s[0] != 0 || s[1] != 0 {
+                let idx = (p % RATE) as usize * 2;
+                self.buf[idx] = s[0];
+                self.buf[idx + 1] = s[1];
+                self.sound_end = self.sound_end.max(p + 1);
+            }
+        }
+        all
+    }
+
+    fn take(&mut self, out: &mut [i16]) -> bool {
+        if self.sound_end <= self.flushed {
+            self.flushed += FRAME;
+            return false;
+        }
+        for i in 0..FRAME {
+            let idx = ((self.flushed + i) % RATE) as usize * 2;
+            for k in 0..2 {
+                out[i as usize * 2 + k] = std::mem::take(&mut self.buf[idx + k]);
+            }
+        }
+        self.flushed += FRAME;
+        true
+    }
+}
+
+pub struct Aac {
+    raw: *mut OcAacOpaque,
+}
+
+unsafe impl Send for Aac {}
+
+extern "C" fn aac_trampoline(data: *const u8, size: c_int, userdata: *mut c_void) {
+    if data.is_null() || size <= 0 || userdata.is_null() {
+        return;
+    }
+    unsafe {
+        let cb = &mut *(userdata as *mut &mut dyn FnMut(&[u8]));
+        cb(std::slice::from_raw_parts(data, size as usize));
+    }
+}
+
+impl Aac {
+    pub fn new() -> Result<Self, String> {
+        Self::with(AAC_BITRATE)
+    }
+
+    pub fn with(bitrate: u32) -> Result<Self, String> {
+        let raw = unsafe { oc_aac_open(bitrate) };
+        if raw.is_null() {
+            return Err("Failed to open FFmpeg AAC encoder".into());
+        }
+        Ok(Aac { raw })
+    }
+
+    pub fn encode(&mut self, pcm: &[i16], sink: &mut dyn FnMut(&[u8])) -> Result<(), String> {
+        if pcm.len() != FRAME as usize * 2 {
+            return Err("AAC encode expects 1024 stereo samples".into());
+        }
+        let mut obj: &mut dyn FnMut(&[u8]) = sink;
+        let ud = &mut obj as *mut &mut dyn FnMut(&[u8]) as *mut c_void;
+        let r = unsafe { oc_aac_encode(self.raw, pcm.as_ptr(), FRAME as c_int, aac_trampoline, ud) };
+        if r == 0 { Ok(()) } else { Err(format!("AAC encode error {r}")) }
+    }
+}
+
+impl Drop for Aac {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { oc_aac_close(self.raw) };
+        }
+    }
+}
+
+/// The encoder with the silence rule: silence costs no encoder work.
+pub struct Coder {
+    aac: Aac,
+    silent: Arc<[u8]>,
+    silent_run: u32,
+}
+
+impl Coder {
+    pub fn new() -> Result<Self, String> {
+        Ok(Coder { aac: Aac::new()?, silent: Arc::from(&SILENT_FRAME[..]), silent_run: 0 })
+    }
+
+    pub fn new_quiet() -> Result<Self, String> {
+        Ok(Coder { silent_run: SILENT_BEFORE_SKIP, ..Self::new()? })
+    }
+
+    pub fn quiet(&self) -> bool {
+        self.silent_run >= SILENT_BEFORE_SKIP
+    }
+
+    pub fn frame(&mut self, pcm: &mut [i16], sound: bool, out: &mut dyn FnMut(Arc<[u8]>)) -> Result<(), String> {
+        if sound {
+            self.silent_run = 0;
+        } else if self.quiet() {
+            out(self.silent.clone());
+            return Ok(());
+        } else {
+            self.silent_run += 1;
+            pcm.fill(0);
+        }
+        self.aac.encode(pcm, &mut |f| out(Arc::from(f)))
+    }
+}
+
+fn mic_level(pcm: &mut [i16], percent: u32) -> bool {
+    if percent != 100 {
+        for x in pcm.iter_mut() {
+            *x = (crate::cut::louder(*x as f32 / 32768.0, percent as f32 / 100.0) * 32767.0) as i16;
+        }
+    }
+    percent > 0
+}
+
+extern "C" fn dev_trampoline(id: *const c_char, desc: *const c_char, userdata: *mut c_void) {
+    if id.is_null() || desc.is_null() || userdata.is_null() {
+        return;
+    }
+    unsafe {
+        let list = &mut *(userdata as *mut Vec<(String, String)>);
+        let id_s = CStr::from_ptr(id).to_string_lossy().into_owned();
+        let desc_s = CStr::from_ptr(desc).to_string_lossy().into_owned();
+        if !list.iter().any(|x| x.0 == id_s) {
+            list.push((id_s, desc_s));
+        }
+    }
+}
+
+/// Live PipeWire audio devices: `(node.name, description)`. `mic = true` lists Sources; `false` lists Sinks.
+pub fn devices(mic: bool) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    unsafe {
+        oc_audio_list_devices(mic as c_int, dev_trampoline, &mut out as *mut Vec<(String, String)> as *mut c_void);
+    }
+    out
+}
+
+#[derive(Default)]
+struct Inbox {
+    packets: Vec<(usize, i64, Vec<i16>)>,
+}
+
+extern "C" fn audio_pkt_cb(lane: c_int, ts_ns: i64, pcm: *const i16, frames: c_int, userdata: *mut c_void) {
+    if pcm.is_null() || frames <= 0 || userdata.is_null() || !(0..=2).contains(&lane) {
+        return;
+    }
+    unsafe {
+        let inbox = &*(userdata as *const Mutex<Inbox>);
+        let slice = std::slice::from_raw_parts(pcm, frames as usize * 2);
+        // Filter pure digital silence cheaply
+        let silent = !slice.iter().any(|&x| x.unsigned_abs() > 1);
+        if let Ok(mut guard) = inbox.try_lock() {
+            if guard.packets.len() < 512 {
+                guard.packets.push((lane as usize, ts_ns, if silent { vec![] } else { slice.to_vec() }));
+            }
+        }
+    }
+}
+
+/// The PipeWire audio thread. `start_ns` is the `CLOCK_MONOTONIC` timestamp of video frame 0.
+pub fn run(sh: Arc<AudioShared>, start_ns: i64, desktop: Option<&str>, mic: Option<&str>) -> Result<(), String> {
+    *sh.waker.lock().unwrap() = Some(std::thread::current());
+    let mut coder = Coder::new()?;
+
+    let inbox = Box::new(Mutex::new(Inbox::default()));
+    let inbox_ptr = &*inbox as *const Mutex<Inbox> as *mut c_void;
+
+    let d_cstr = desktop.and_then(|s| CString::new(s).ok());
+    let m_cstr = mic.and_then(|s| CString::new(s).ok());
+    let cap = unsafe {
+        oc_audio_open(
+            desktop.is_some() as c_int,
+            d_cstr.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            mic.is_some() as c_int,
+            m_cstr.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            audio_pkt_cb,
+            inbox_ptr,
+        )
+    };
+    if cap.is_null() {
+        return Err("Failed to open PipeWire audio capture".into());
+    }
+    sh.opens.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut devs = sh.devices.lock().unwrap();
+        devs[0] = desktop.map(|d| if d.is_empty() { "PipeWire Default".into() } else { d.into() }).unwrap_or_default();
+        devs[1] = mic.map(|m| if m.is_empty() { "PipeWire Default".into() } else { m.into() }).unwrap_or_default();
+    }
+
+    let flushed = {
+        let mut r = sh.rings.lock().unwrap();
+        let end = r.iter().map(|r| r.end()).max().unwrap_or(0);
+        r.iter_mut().for_each(|r| r.fill(end));
+        end as i64 * FRAME
+    };
+    let mut lanes = [0, 1, 2].map(|_| Lane::new(flushed));
+    let mut coders: Vec<Coder> = vec![];
+    let mut split = sh.rings.lock().unwrap().len() > 1;
+    let mut pcm = [0i16; FRAME as usize * 2];
+    let mut parts_pcm = [[0i16; FRAME as usize * 2]; 3];
+
+    let to_pos = move |ts_ns: i64| ((ts_ns - start_ns) as i128 * RATE as i128 / 1_000_000_000i128) as i64;
+    let margin = RATE * 120 / 1000;
+
+    while !sh.quit.load(Ordering::Relaxed) {
+        std::thread::park_timeout(Duration::from_millis(100));
+
+        let pkts = std::mem::take(&mut inbox.lock().unwrap().packets);
+        for (lane, ts, data) in pkts {
+            let frames = if data.is_empty() { FRAME } else { (data.len() / 2) as i64 };
+            let opt = (!data.is_empty()).then_some(data.as_slice());
+            lanes[lane].packet(to_pos(ts), frames, opt, &sh);
+        }
+
+        let has_voice = unsafe { oc_audio_has_voice(cap) != 0 };
+        let need_split = (desktop.is_some() && mic.is_some()) || has_voice;
+        if need_split && !split {
+            split = true;
+            let mut r = sh.rings.lock().unwrap();
+            if r.len() == 1 {
+                let parts = [r[0].twin(true), r[0].twin(false), r[0].twin(false)];
+                r.extend(parts);
+            }
+        }
+        if split && coders.is_empty() {
+            coders = (0..3).map(|_| Coder::new_quiet()).collect::<Result<Vec<_>, _>>()?;
+        }
+
+        let ready = to_pos(crate::recorder::mono_ns()) - margin;
+        while lanes[0].flushed + FRAME <= ready {
+            let mut has = [false; 3];
+            for i in 0..3 {
+                has[i] = lanes[i].take(&mut parts_pcm[i]);
+            }
+            if has[2] {
+                has[2] = mic_level(&mut parts_pcm[2], sh.mic_volume.load(Ordering::Relaxed));
+            }
+
+            // When Voice is captured separately from Desktop sink monitor, subtract Voice from Game
+            // so Game track excludes Discord/TeamSpeak while Track 1 ("OpenClip") keeps full mix!
+            let mut game_pcm = parts_pcm[0];
+            let mut has_game = has[0];
+            if has_voice && has[0] && has[1] {
+                let mut non_zero = false;
+                for i in 0..game_pcm.len() {
+                    let v = (game_pcm[i] as i32 - parts_pcm[1][i] as i32).clamp(-32768, 32767) as i16;
+                    game_pcm[i] = v;
+                    if v.unsigned_abs() > 2 {
+                        non_zero = true;
+                    }
+                }
+                has_game = non_zero;
+            }
+
+            // Mix = Desktop (already contains Game+Voice) + Mic
+            let mix_has = has[0] || has[2];
+            if mix_has {
+                for i in 0..pcm.len() {
+                    let a = if has[0] { parts_pcm[0][i] as i32 } else { 0 };
+                    let b = if has[2] { parts_pcm[2][i] as i32 } else { 0 };
+                    pcm[i] = (a + b).clamp(-32768, 32767) as i16;
+                }
+            }
+
+            let mut rings = sh.rings.lock().unwrap();
+            coder.frame(&mut pcm, mix_has, &mut |f| rings[0].push(f))?;
+            if split && rings.len() >= 4 {
+                coders[0].frame(&mut game_pcm, has_game, &mut |f| rings[1].push(f))?;
+                coders[1].frame(&mut parts_pcm[1], has[1], &mut |f| rings[2].push(f))?;
+                coders[2].frame(&mut parts_pcm[2], has[2], &mut |f| rings[3].push(f))?;
+            }
+        }
+    }
+
+    unsafe { oc_audio_close(cap) };
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aac_encodes_and_skips_silence() {
+        let mut c = Coder::new().unwrap();
+        let mut frames = vec![];
+        let mut pcm = [0i16; FRAME as usize * 2];
+        for i in 0..FRAME as usize {
+            let s = ((i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin() * 12000.0) as i16;
+            pcm[i * 2] = s;
+            pcm[i * 2 + 1] = s;
+        }
+        // Encode 10 tone frames (note: FFmpeg AAC has 1 frame initial priming delay)
+        for _ in 0..10 {
+            c.frame(&mut pcm, true, &mut |f| frames.push(f)).unwrap();
+        }
+        assert!(frames.len() >= 8 && frames.iter().all(|f| f.len() > 20));
+        // Now feed silence: after SILENT_BEFORE_SKIP frames it emits SILENT_FRAME directly
+        let before = frames.len();
+        for _ in 0..8 {
+            c.frame(&mut pcm, false, &mut |f| frames.push(f)).unwrap();
+        }
+        assert!(c.quiet());
+        assert_eq!(&frames[frames.len() - 1][..], &SILENT_FRAME[..]);
+        assert!(frames.len() > before);
+    }
+
+    #[test]
+    fn lane_timestamp_sync() {
+        let sh = AudioShared::new(10, Arc::new(AtomicU32::new(100)));
+        let mut lane = Lane::new(0);
+        let tone = vec![1000i16; FRAME as usize * 2];
+        // Put packet at sample position FRAME * 2 (2 frames of silence at start)
+        lane.packet(FRAME * 2, FRAME, Some(&tone), &sh);
+        let mut out = [0i16; FRAME as usize * 2];
+        assert!(lane.take(&mut out) && out.iter().all(|&x| x == 0)); // frame 0: silent zeros
+        assert!(lane.take(&mut out) && out.iter().all(|&x| x == 0)); // frame 1: silent zeros
+        assert!(lane.take(&mut out) && out[0] == 1000);              // frame 2: tone!
+        assert!(!lane.take(&mut out));                               // frame 3: silent elided!
+    }
+}

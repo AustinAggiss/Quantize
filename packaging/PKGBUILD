@@ -1,0 +1,63 @@
+# Maintainer: OpenClip Linux Port
+pkgname=openclip
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Lightweight native Linux game clipping & replay buffer daemon + editor (KDE Plasma Wayland / PipeWire / NVENC & VA-API)"
+arch=('x86_64')
+url="https://github.com/m0r1s/openclip"
+license=('MIT')
+depends=(
+  'ffmpeg'
+  'pipewire'
+  'systemd-libs'
+  'vulkan-icd-loader'
+  'libva'
+  'libdrm'
+  'libx11'
+  'libxext'
+  'curl'
+  'xdg-desktop-portal'
+)
+makedepends=(
+  'cargo'
+  'rust'
+  'pkgconf'
+  'shaderc'
+  'gcc'
+)
+optdepends=(
+  'xdg-desktop-portal-kde: Native KDE Plasma 6 ScreenCast & GlobalShortcuts support'
+  'nvidia-utils: Zero-copy Vulkan Compute -> CUDA -> NVENC hardware encoding on NVIDIA GPUs'
+  'wl-clipboard: Copy clips and Discord transcodes to Wayland clipboard'
+  'xclip: Copy clips to X11 clipboard'
+  'kdialog: Native KDE folder chooser in Settings'
+  'dolphin: Reveal clips in file manager'
+  'libx264: Software H.264 fallback when no hardware encoder is available'
+)
+options=('!lto')
+
+build() {
+  cd "${startdir}/.."
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --locked
+}
+
+check() {
+  cd "${startdir}/.."
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --release --locked
+}
+
+package() {
+  cd "${startdir}/.."
+  install -Dm755 "target/release/openclip" "${pkgdir}/usr/bin/openclip"
+  install -Dm644 "packaging/openclip.desktop" "${pkgdir}/usr/share/applications/openclip.desktop"
+  if [ -f "assets/icon.svg" ]; then
+    install -Dm644 "assets/icon.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/openclip.svg"
+  fi
+  if [ -f "assets/logo.png" ]; then
+    install -Dm644 "assets/logo.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/openclip.png"
+  fi
+}

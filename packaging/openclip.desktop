@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=OpenClip
+GenericName=Game Clipping & Replay Buffer
+Comment=Lightweight native replay buffer, continuous recorder, and lossless clip editor
+Exec=openclip --ui
+Icon=openclip
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+Keywords=clip;replay;shadowplay;record;screen;nvenc;vaapi;pipewire;
+StartupWMClass=openclip
+Actions=StartDaemon;SaveClip;
+
+[Desktop Action StartDaemon]
+Name=Start Background Recorder
+Exec=openclip
+
+[Desktop Action SaveClip]
+Name=Save Replay Clip
+Exec=openclip --save

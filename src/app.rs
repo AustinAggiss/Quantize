@@ -1,0 +1,853 @@
+//! The background daemon: headless recorder, KDE StatusNotifierItem tray + DBusMenu,
+//! Wayland GlobalShortcuts portal + optional evdev Mouse 3/4/5 listener, Unix socket IPC,
+//! watchdog, game watcher, Discord Rich Presence, crash rescue, and XDG autostart.
+
+#![allow(dead_code)]
+
+use crate::film;
+use crate::recorder::{self, Config, Shared, STATE_RECORDING};
+use crate::settings::{Key, Settings};
+use std::ffi::{CStr, CString};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::raw::{c_char, c_int, c_void};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const PAUSED: isize = 4;
+
+pub const CMD_SAVE: usize = 1;
+pub const CMD_FOLDER: usize = 2;
+pub const CMD_SETTINGS: usize = 3;
+pub const CMD_AUTOSTART: usize = 5;
+pub const CMD_QUIT: usize = 6;
+pub const CMD_PAUSE: usize = 7;
+pub const CMD_COVER: usize = 8;
+pub const CMD_RECORD: usize = 9;
+
+#[repr(C)]
+struct OcKdeDbusOpaque {
+    _private: [u8; 0],
+}
+
+type OcTrayCmdCb = extern "C" fn(cmd: c_int, userdata: *mut c_void);
+type OcShortcutCb = extern "C" fn(shortcut_id: *const c_char, userdata: *mut c_void);
+
+extern "C" {
+    fn oc_kde_start(on_cmd: OcTrayCmdCb, on_shortcut: OcShortcutCb, userdata: *mut c_void) -> *mut OcKdeDbusOpaque;
+    fn oc_kde_update_tray(
+        k: *mut OcKdeDbusOpaque,
+        state: c_int,
+        filming: c_int,
+        flash: c_int,
+        autostart: c_int,
+        tooltip: *const c_char,
+        status_label: *const c_char,
+        save_label: *const c_char,
+        rec_label: *const c_char,
+    );
+    fn oc_kde_set_shortcuts(
+        k: *mut OcKdeDbusOpaque,
+        count: c_int,
+        ids: *const *const c_char,
+        descs: *const *const c_char,
+        trigs: *const *const c_char,
+    );
+    fn oc_kde_stop(k: *mut OcKdeDbusOpaque);
+    pub fn oc_kde_notify(summary: *const c_char, body: *const c_char, urgent: c_int) -> c_int;
+}
+
+pub fn exe() -> std::io::Result<PathBuf> {
+    let p = std::env::current_exe()?;
+    Ok(std::fs::canonicalize(&p).unwrap_or(p))
+}
+
+/// Persistent executable path: returns `$APPIMAGE` when running from an AppImage so autostart
+/// and portable config point to the real `.AppImage` file instead of a temporary FUSE mount.
+pub fn launch_exe() -> std::io::Result<PathBuf> {
+    if let Some(ai) = std::env::var_os("APPIMAGE").filter(|s| !s.is_empty()) {
+        return Ok(PathBuf::from(ai));
+    }
+    exe()
+}
+
+pub fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+pub fn socket_path() -> PathBuf {
+    runtime_dir().join("openclip.sock")
+}
+
+fn lock_path() -> PathBuf {
+    runtime_dir().join("openclip.lock")
+}
+
+/// Send a one-way IPC command to the running daemon.
+pub fn ipc_send(cmd: &str) -> std::io::Result<String> {
+    let mut s = UnixStream::connect(socket_path())?;
+    let _ = s.set_read_timeout(Some(Duration::from_millis(800)));
+    let _ = s.set_write_timeout(Some(Duration::from_millis(800)));
+    writeln!(s, "{cmd}")?;
+    s.flush()?;
+    let mut resp = String::new();
+    let _ = s.read_to_string(&mut resp);
+    Ok(resp.trim().to_string())
+}
+
+/// Query daemon status: `(state, filled_ms, size_kb, film_ms, keys_bad, record_bad)`
+/// `state`: 0 = not running, 1 = starting, 2 = recording, 3 = error, 4 = paused.
+pub fn ipc_status() -> (isize, u32, u32, u32, u32, bool) {
+    let Ok(r) = ipc_send("STATUS") else { return (0, 0, 0, 0, 0, false) };
+    let parts: Vec<&str> = r.split('|').collect();
+    let g = |i: usize| parts.get(i).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    (g(0) as isize, g(1), g(2), g(3), g(4), g(5) != 0)
+}
+
+/// Query live technical stats formatted as key=value lines for the Values page.
+pub fn ipc_stats() -> String {
+    ipc_send("STATS").unwrap_or_default()
+}
+
+// ---------------------------------------------------------------- XDG Autostart
+
+fn autostart_path() -> PathBuf {
+    let cfg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    cfg.join("autostart").join("openclip.desktop")
+}
+
+pub fn autostart_is_on() -> bool {
+    autostart_path().exists()
+}
+
+pub fn set_autostart(on: bool) {
+    let p = autostart_path();
+    if on {
+        let exe = launch_exe().unwrap_or_else(|_| PathBuf::from("openclip"));
+        let content = format!(
+            "[Desktop Entry]\nType=Application\nName=OpenClip\nComment=Instant replay clipper\nExec=\"{}\"\nIcon=openclip\nTerminal=false\nCategories=AudioVideo;Recorder;\nX-GNOME-Autostart-enabled=true\n",
+            exe.display()
+        );
+        let _ = crate::settings::write_whole(&p, &content);
+    } else {
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
+/// True if user cannot read any `/dev/input/event*` node (needed only for Mouse 3/4/5 global bindings on Wayland).
+pub fn mouse_needs_input_group() -> bool {
+    let Ok(rd) = std::fs::read_dir("/dev/input") else { return true };
+    let mut saw_event = false;
+    for e in rd.flatten() {
+        let name = e.file_name();
+        if name.to_string_lossy().starts_with("event") {
+            saw_event = true;
+            if File::open(e.path()).is_ok() {
+                return false;
+            }
+        }
+    }
+    saw_event
+}
+
+fn popup(kind: &str, arg: Option<&str>, screen: &str) {
+    if let Ok(exe) = exe() {
+        let mut c = Command::new(exe);
+        c.arg("--toast").arg(kind);
+        if !screen.is_empty() {
+            c.env(crate::toast::SCREEN, screen);
+        }
+        if let Some(a) = arg {
+            c.arg(a);
+        }
+        let _ = c.spawn();
+    }
+}
+
+fn open_folder(folder: &std::path::Path) {
+    let _ = std::fs::create_dir_all(folder);
+    let _ = Command::new("xdg-open").arg(folder).spawn();
+}
+
+pub fn open_ui(extra: &[&str]) {
+    if let Ok(exe) = exe() {
+        let _ = Command::new(exe).arg("--ui").args(extra).spawn();
+    }
+}
+
+// ---------------------------------------------------------------- evdev Mouse 3/4/5 listener
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct InputEvent {
+    tv_sec: libc::time_t,
+    tv_usec: libc::suseconds_t,
+    type_: u16,
+    code: u16,
+    value: i32,
+}
+
+const EV_KEY: u16 = 1;
+const BTN_MIDDLE: u16 = 0x112;
+const BTN_SIDE: u16 = 0x113;
+const BTN_EXTRA: u16 = 0x114;
+const KEY_LEFTCTRL: u16 = 29;
+const KEY_RIGHTCTRL: u16 = 97;
+const KEY_LEFTSHIFT: u16 = 42;
+const KEY_RIGHTSHIFT: u16 = 54;
+const KEY_LEFTALT: u16 = 56;
+const KEY_RIGHTALT: u16 = 100;
+const KEY_LEFTMETA: u16 = 125;
+const KEY_RIGHTMETA: u16 = 126;
+
+fn spawn_evdev_mouse(keys: Vec<(usize, Key)>, tx: Sender<DaemonEvent>, quit: Arc<AtomicBool>) {
+    if keys.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let Ok(rd) = std::fs::read_dir("/dev/input") else { return };
+        let mut files: Vec<File> = Vec::new();
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with("event") {
+                if let Ok(f) = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(e.path()) {
+                    files.push(f);
+                }
+            }
+        }
+        if files.is_empty() {
+            return;
+        }
+        let mut mods = 0u32;
+        let mut buf = [InputEvent::default(); 16];
+        let ev_sz = std::mem::size_of::<InputEvent>();
+        while !quit.load(Ordering::Relaxed) {
+            let mut pfds: Vec<libc::pollfd> = files
+                .iter()
+                .map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 })
+                .collect();
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 100) };
+            if rc <= 0 {
+                continue;
+            }
+            for (pfd, f) in pfds.iter().zip(files.iter_mut()) {
+                if pfd.revents & libc::POLLIN == 0 {
+                    continue;
+                }
+                let raw = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * ev_sz) };
+                if let Ok(n) = f.read(raw) {
+                    for ev in &buf[..n / ev_sz] {
+                        if ev.type_ != EV_KEY {
+                            continue;
+                        }
+                        let down = ev.value != 0;
+                        let bit = match ev.code {
+                            KEY_LEFTALT | KEY_RIGHTALT => Some(1),
+                            KEY_LEFTCTRL | KEY_RIGHTCTRL => Some(2),
+                            KEY_LEFTSHIFT | KEY_RIGHTSHIFT => Some(4),
+                            KEY_LEFTMETA | KEY_RIGHTMETA => Some(8),
+                            _ => None,
+                        };
+                        if let Some(b) = bit {
+                            if down { mods |= b; } else { mods &= !b; }
+                            continue;
+                        }
+                        if ev.value == 1 {
+                            let vk = match ev.code {
+                                BTN_MIDDLE => Some(4),
+                                BTN_SIDE => Some(5),
+                                BTN_EXTRA => Some(6),
+                                _ => None,
+                            };
+                            if let Some(vk) = vk {
+                                for &(idx, k) in &keys {
+                                    if k.vk == vk && k.mods == mods {
+                                        let _ = tx.send(DaemonEvent::Hotkey(idx));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------- Daemon Loop
+
+enum DaemonEvent {
+    Command(usize),
+    Hotkey(usize), // 0..KEYS = clip key, 9 = record key
+    SaveArg(u32),
+    Reload,
+    Saved(Option<PathBuf>),
+    Film(usize),
+    Query(String, mpsc::Sender<String>),
+}
+
+extern "C" fn on_tray_cmd(cmd: c_int, userdata: *mut c_void) {
+    if userdata.is_null() { return; }
+    let tx = unsafe { &*(userdata as *const Sender<DaemonEvent>) };
+    let _ = tx.send(DaemonEvent::Command(cmd as usize));
+}
+
+extern "C" fn on_shortcut(id: *const c_char, userdata: *mut c_void) {
+    if id.is_null() || userdata.is_null() { return; }
+    let tx = unsafe { &*(userdata as *const Sender<DaemonEvent>) };
+    let s = unsafe { CStr::from_ptr(id).to_string_lossy() };
+    if s == "record" {
+        let _ = tx.send(DaemonEvent::Hotkey(CMD_RECORD));
+    } else if let Some(idx) = s.strip_prefix("save_").and_then(|n| n.parse::<usize>().ok()) {
+        let _ = tx.send(DaemonEvent::Hotkey(idx));
+    }
+}
+
+struct Daemon {
+    settings: Settings,
+    shared: Arc<Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    paused: bool,
+    flash_until: Option<Instant>,
+    film_asked: bool,
+    later: bool,
+    guard: recorder::Guard,
+    watch: crate::games::Watch,
+    discord: Option<crate::discord::Status>,
+    playing: Option<crate::discord::Playing>,
+    no_cover: Vec<String>,
+    mouse_quit: Option<Arc<AtomicBool>>,
+    kde: *mut OcKdeDbusOpaque,
+    tx: Sender<DaemonEvent>,
+}
+
+impl Daemon {
+    fn config(&self) -> Config {
+        let s = &self.settings;
+        Config {
+            fps: s.fps,
+            clip_seconds: s.longest(),
+            rc: crate::encoder::RateControl::Quality(s.quality),
+            quality: Some(s.quality),
+            height: s.height,
+            folder: s.folder.clone(),
+            desktop_audio: s.desktop_audio,
+            mic: s.mic,
+            sound_device: s.sound_device.clone(),
+            mic_device: s.mic_device.clone(),
+            disk: s.disk,
+            test: false,
+            probe: 0,
+            trim: true,
+            no_fill: false,
+            no_direct: false,
+            no_shader: false,
+        }
+    }
+
+    fn naming(&self) -> recorder::Naming {
+        recorder::Naming {
+            pattern: self.settings.name.clone(),
+            date: self.settings.date,
+            folders: self.settings.folders,
+        }
+    }
+
+    fn filming(&self) -> bool {
+        self.shared.film.load(Ordering::Relaxed) || self.shared.film_ms.load(Ordering::Relaxed) > 0
+    }
+
+    fn state_code(&self) -> isize {
+        if self.paused {
+            PAUSED
+        } else {
+            self.shared.state.load(Ordering::Relaxed) as isize + 1
+        }
+    }
+
+    fn start_recorder(&mut self) {
+        self.shared = Shared::new();
+        *self.shared.name.lock().unwrap() = self.naming();
+        *self.shared.screen.lock().unwrap() = self.settings.screen.clone();
+        self.shared.mic_volume.store(self.settings.mic_volume, Ordering::Relaxed);
+        let tx1 = self.tx.clone();
+        *self.shared.on_saved.lock().unwrap() = Some(Box::new(move |p| {
+            let _ = tx1.send(DaemonEvent::Saved(p));
+        }));
+        let tx2 = self.tx.clone();
+        *self.shared.on_film.lock().unwrap() = Some(Box::new(move |w| {
+            let _ = tx2.send(DaemonEvent::Film(w));
+        }));
+        let cfg = self.config();
+        let sh = self.shared.clone();
+        self.thread = Some(std::thread::spawn(move || recorder::run(cfg, sh)));
+        self.guard = recorder::Guard::default();
+    }
+
+    fn stop_recorder(&mut self) {
+        self.shared.quit.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+
+    fn bind_shortcuts(&mut self) {
+        // 1. Wayland GlobalShortcuts portal for keyboard shortcuts
+        let mut ids = Vec::new();
+        let mut descs = Vec::new();
+        let mut trigs = Vec::new();
+        for (i, k) in self.settings.keys().into_iter().enumerate() {
+            if let Some(tr) = k.xdg_trigger() {
+                ids.push(CString::new(format!("save_{i}")).unwrap());
+                descs.push(CString::new(format!("Save last {} clip", crate::ui::length_short(k.seconds))).unwrap());
+                trigs.push(CString::new(tr).unwrap());
+            }
+        }
+        if let Some(r) = self.settings.record() {
+            if let Some(tr) = r.xdg_trigger() {
+                ids.push(CString::new("record").unwrap());
+                descs.push(CString::new("Start / stop recording").unwrap());
+                trigs.push(CString::new(tr).unwrap());
+            }
+        }
+        let id_p: Vec<*const c_char> = ids.iter().map(|c| c.as_ptr()).collect();
+        let desc_p: Vec<*const c_char> = descs.iter().map(|c| c.as_ptr()).collect();
+        let trig_p: Vec<*const c_char> = trigs.iter().map(|c| c.as_ptr()).collect();
+        unsafe {
+            oc_kde_set_shortcuts(self.kde, ids.len() as c_int, id_p.as_ptr(), desc_p.as_ptr(), trig_p.as_ptr());
+        }
+
+        // 2. evdev listener for Mouse 3/4/5 bindings
+        if let Some(q) = self.mouse_quit.take() {
+            q.store(true, Ordering::Relaxed);
+        }
+        let mut mkeys: Vec<(usize, Key)> = self
+            .settings
+            .keys()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, k)| k.is_mouse())
+            .collect();
+        if let Some(r) = self.settings.record().filter(|k| k.is_mouse()) {
+            mkeys.push((CMD_RECORD, r));
+        }
+        if !mkeys.is_empty() {
+            let q = Arc::new(AtomicBool::new(false));
+            self.mouse_quit = Some(q.clone());
+            spawn_evdev_mouse(mkeys, self.tx.clone(), q);
+        }
+    }
+
+    fn update_tray(&self) {
+        let state = self.state_code() as c_int;
+        let filming = self.filming();
+        let flash = self.flash_until.map_or(false, |t| Instant::now() < t);
+        let status_label = match state {
+            2 if filming => format!("Recording ({})", crate::ui::clock((self.shared.film_ms.load(Ordering::Relaxed) / 1000) as f64)),
+            2 => format!("Replay is on — {}", self.settings.keys_text()),
+            4 => "Paused — Nothing is recorded".into(),
+            3 => "No picture — Retrying".into(),
+            _ => "Starting...".into(),
+        };
+        let save_label = format!("Save clip ({})", self.settings.hotkey_name());
+        let rec_label = if filming {
+            "Stop recording".into()
+        } else if let Some(r) = self.settings.record() {
+            format!("Start recording ({})", r.name())
+        } else {
+            "Start recording".into()
+        };
+        let c_tip = CString::new(status_label.as_str()).unwrap_or_default();
+        let c_st = CString::new(status_label.as_str()).unwrap_or_default();
+        let c_sv = CString::new(save_label.as_str()).unwrap_or_default();
+        let c_rc = CString::new(rec_label.as_str()).unwrap_or_default();
+        unsafe {
+            oc_kde_update_tray(
+                self.kde,
+                state,
+                filming as c_int,
+                flash as c_int,
+                autostart_is_on() as c_int,
+                c_tip.as_ptr(),
+                c_st.as_ptr(),
+                c_sv.as_ptr(),
+                c_rc.as_ptr(),
+            );
+        }
+    }
+
+    fn trigger_save(&mut self, seconds: u32) {
+        if self.paused || self.shared.state.load(Ordering::Relaxed) != STATE_RECORDING {
+            return;
+        }
+        let sec = if seconds == 0 { self.settings.clip_seconds } else { seconds };
+        let g = self.watch.game((sec as usize / 2).max(1));
+        *self.shared.game.lock().unwrap() = g;
+        self.shared.save.store(sec, Ordering::Relaxed);
+    }
+
+    fn toggle_record(&mut self) {
+        if self.paused {
+            return;
+        }
+        let now = self.shared.film.load(Ordering::Relaxed);
+        if !now {
+            self.film_asked = true;
+            *self.shared.film_game.lock().unwrap() = self.watch.playing.as_ref().map(|p| p.name.clone());
+        }
+        self.shared.film.store(!now, Ordering::Relaxed);
+        self.update_tray();
+    }
+
+    fn reload_settings(&mut self) {
+        let new = Settings::load();
+        crate::log::set(new.log);
+        crate::log::changes(&self.settings, &new);
+        let restarts = self.settings.restarts(&new);
+        self.settings = new;
+        *self.shared.name.lock().unwrap() = self.naming();
+        self.shared.mic_volume.store(self.settings.mic_volume, Ordering::Relaxed);
+        self.watch.set_own(&self.settings.games);
+        self.bind_shortcuts();
+        if restarts && !self.paused {
+            if self.filming() {
+                self.later = true;
+            } else {
+                self.stop_recorder();
+                self.start_recorder();
+            }
+        }
+        if !self.settings.discord {
+            self.discord = None;
+            self.playing = None;
+        }
+        self.update_tray();
+    }
+
+    fn sync_discord(&mut self) {
+        if !self.settings.discord {
+            return;
+        }
+        if let Some(g) = &self.watch.playing {
+            let cover = crate::discord::cover(&g.name).unwrap_or_default();
+            if cover.is_empty() && !self.no_cover.contains(&g.name) {
+                self.no_cover.push(g.name.clone());
+                if let Ok(exe) = exe() {
+                    let _ = Command::new(exe).args(["--cover", &g.name, &g.exe]).spawn();
+                }
+            }
+            let p = crate::discord::Playing { game: g.name.clone(), since: g.since, cover };
+            if self.playing.as_ref() != Some(&p) {
+                self.playing = Some(p.clone());
+                self.discord.get_or_insert_with(crate::discord::Status::new).show(Some(p));
+            }
+        } else if self.playing.take().is_some() {
+            if let Some(d) = &self.discord {
+                d.show(None);
+            }
+        }
+    }
+
+    fn format_stats(&self) -> String {
+        let s = self.shared.stats.lock().unwrap().clone();
+        format!(
+            "screen={}\nsource={}x{}@{:.0}\nvideo={}x{}@{}\nencoder={}\nconversion={}\nlimit={}\nms={}\nframes={}\nlate={}\nimages={}\nencoded={}\nbytes={}\nring={}\nram={}\ndisk={}\nlost={}\nsound={}\ntracks={}\ndev0={}\ndev1={}\nopens={}\njumps={}\nsaved_ms={}\nsaved_bytes={}\n",
+            s.screen, s.source.0, s.source.1, s.source.2,
+            s.video.0, s.video.1, s.video.2,
+            s.encoder, s.conversion, s.limit, s.ms,
+            s.frames, s.late, s.images, s.encoded, s.bytes,
+            s.ring, s.ram, s.disk as u8, s.lost,
+            s.sound, s.tracks, s.devices[0], s.devices[1],
+            s.opens, s.jumps, s.saved.0, s.saved.1
+        )
+    }
+}
+
+/// Start the Unix domain socket IPC server thread.
+fn start_ipc_server(tx: Sender<DaemonEvent>, quit: Arc<AtomicBool>) {
+    let sock = socket_path();
+    let _ = std::fs::remove_file(&sock);
+    let Ok(listener) = UnixListener::bind(&sock) else { return };
+    let _ = listener.set_nonblocking(true);
+    std::thread::spawn(move || {
+        while !quit.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(&stream);
+                    if reader.read_line(&mut line).is_ok() {
+                        let cmd = line.trim();
+                        let (rtx, rrx) = mpsc::channel();
+                        if tx.send(DaemonEvent::Query(cmd.to_string(), rtx)).is_ok() {
+                            if let Ok(ans) = rrx.recv_timeout(Duration::from_millis(800)) {
+                                let _ = stream.write_all(ans.as_bytes());
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+        let _ = std::fs::remove_file(&sock);
+    });
+}
+
+/// Main daemon entry point (`openclip [--again] [--paused]`).
+pub fn run(again: bool, paused: bool) {
+    // Single-instance check via flock
+    let lock_f = match File::options().read(true).write(true).create(true).open(lock_path()) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    if unsafe { libc::flock(lock_f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        // Already running! Open the UI window instead.
+        if !again {
+            open_ui(&[]);
+        }
+        return;
+    }
+
+    let settings = Settings::load();
+    crate::log::begin(if again { "Daemon restarted" } else { "Daemon started" }, &settings);
+
+    let (tx, rx): (Sender<DaemonEvent>, Receiver<DaemonEvent>) = mpsc::channel();
+    let tx_box = Box::new(tx.clone());
+    let tx_ptr = Box::into_raw(tx_box) as *mut c_void;
+    let kde = unsafe { oc_kde_start(on_tray_cmd, on_shortcut, tx_ptr) };
+
+    let ipc_quit = Arc::new(AtomicBool::new(false));
+    start_ipc_server(tx.clone(), ipc_quit.clone());
+
+    let mut d = Daemon {
+        settings,
+        shared: Shared::new(),
+        thread: None,
+        paused,
+        flash_until: None,
+        film_asked: false,
+        later: false,
+        guard: recorder::Guard::default(),
+        watch: crate::games::Watch::default(),
+        discord: None,
+        playing: None,
+        no_cover: vec![],
+        mouse_quit: None,
+        kde,
+        tx: tx.clone(),
+    };
+    d.watch.set_own(&d.settings.games);
+    d.bind_shortcuts();
+
+    if !paused {
+        d.start_recorder();
+    }
+    // Rescue any interrupted continuous recordings left by a crash/power cut
+    film::rescue_later(d.settings.folder.clone(), d.naming(), d.shared.clone());
+
+    d.update_tray();
+    if !again && !paused {
+        popup("ready", None, &d.settings.screen);
+    }
+
+    let mut last_tick = Instant::now();
+    let mut last_update = Instant::now();
+    let mut first_update_done = false;
+
+    loop {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(ev) => match ev {
+                DaemonEvent::Command(cmd) => match cmd {
+                    CMD_SAVE => d.trigger_save(0),
+                    CMD_RECORD => d.toggle_record(),
+                    CMD_PAUSE => {
+                        d.paused = !d.paused;
+                        if d.paused { d.stop_recorder(); } else { d.start_recorder(); }
+                        d.update_tray();
+                    }
+                    CMD_SETTINGS => open_ui(&[]),
+                    CMD_FOLDER => open_folder(&d.settings.folder),
+                    CMD_AUTOSTART => {
+                        set_autostart(!autostart_is_on());
+                        d.update_tray();
+                    }
+                    CMD_COVER => d.sync_discord(),
+                    CMD_QUIT => break,
+                    _ => {}
+                },
+                DaemonEvent::Hotkey(idx) => {
+                    if idx == CMD_RECORD {
+                        d.toggle_record();
+                    } else if let Some(k) = d.settings.keys().get(idx).copied() {
+                        d.trigger_save(k.seconds);
+                    }
+                }
+                DaemonEvent::SaveArg(sec) => d.trigger_save(sec),
+                DaemonEvent::Reload => d.reload_settings(),
+                DaemonEvent::Saved(path) => {
+                    if let Some(p) = path {
+                        d.flash_until = Some(Instant::now() + Duration::from_secs(2));
+                        popup("saved", Some(&p.to_string_lossy()), &d.settings.screen);
+                        if d.settings.limit_gb > 0 {
+                            if let Ok(exe) = exe() {
+                                let _ = Command::new(exe).arg("--tidy").spawn();
+                            }
+                        }
+                    } else {
+                        popup("failed", None, &d.settings.screen);
+                    }
+                    d.update_tray();
+                }
+                DaemonEvent::Film(what) => {
+                    let screen = d.settings.screen.clone();
+                    match what {
+                        film::STARTED => {
+                            if d.film_asked {
+                                d.film_asked = false;
+                                popup("filming", None, &screen);
+                            }
+                        }
+                        film::SAVED => {
+                            let p = film::done(film::SAVED);
+                            popup("filmed", p.as_ref().map(|x| x.to_str().unwrap_or("")), &screen);
+                        }
+                        film::FULL => {
+                            let p = film::done(film::FULL);
+                            popup("filmfull", p.as_ref().map(|x| x.to_str().unwrap_or("")), &screen);
+                        }
+                        film::KEPT => popup("filmkept", None, &screen),
+                        film::FAILED => popup("filmfailed", None, &screen),
+                        _ => {}
+                    }
+                    if d.later && !d.filming() {
+                        d.later = false;
+                        d.stop_recorder();
+                        d.start_recorder();
+                    }
+                    d.update_tray();
+                }
+                DaemonEvent::Query(cmd, reply) => {
+                    let ans = if cmd == "STATUS" {
+                        format!(
+                            "{}|{}|{}|{}|0|0",
+                            d.state_code(),
+                            d.shared.filled.load(Ordering::Relaxed),
+                            d.shared.size.load(Ordering::Relaxed),
+                            d.shared.film_ms.load(Ordering::Relaxed),
+                        )
+                    } else if cmd == "STATS" {
+                        d.format_stats()
+                    } else if cmd == "PING" {
+                        "OK".into()
+                    } else if cmd == "RELOAD" {
+                        d.reload_settings();
+                        "OK".into()
+                    } else if cmd == "PAUSE" {
+                        d.paused = !d.paused;
+                        if d.paused { d.stop_recorder(); } else { d.start_recorder(); }
+                        d.update_tray();
+                        "OK".into()
+                    } else if cmd == "RECORD" {
+                        d.toggle_record();
+                        "OK".into()
+                    } else if cmd == "COVER" {
+                        d.sync_discord();
+                        "OK".into()
+                    } else if cmd == "QUIT" {
+                        let _ = reply.send("OK".into());
+                        break;
+                    } else if let Some(rest) = cmd.strip_prefix("SAVE") {
+                        let sec = rest.trim().parse::<u32>().unwrap_or(0);
+                        d.trigger_save(sec);
+                        "OK".into()
+                    } else {
+                        "ERR".into()
+                    };
+                    let _ = reply.send(ans);
+                }
+            },
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        // Clear flash icon after 2 s
+        if let Some(t) = d.flash_until {
+            if Instant::now() >= t {
+                d.flash_until = None;
+                d.update_tray();
+            }
+        }
+
+        // 2-second watchdog, game watcher, Discord RPC, and daily update check
+        if last_tick.elapsed() >= Duration::from_secs(2) {
+            last_tick = Instant::now();
+            d.watch.look((d.settings.longest() as usize / 2).max(1));
+            *d.shared.film_game.lock().unwrap() = d.watch.playing.as_ref().map(|g| g.name.clone());
+            d.sync_discord();
+
+            if !d.paused {
+                let st = d.shared.state.load(Ordering::Relaxed);
+                let fails = d.shared.fails.load(Ordering::Relaxed);
+                let beat = d.shared.beat.load(Ordering::Relaxed);
+                match d.guard.look(st, fails, beat) {
+                    Some(recorder::Alarm::Stopped) => {
+                        popup("stopped", None, &d.settings.screen);
+                        d.update_tray();
+                    }
+                    Some(recorder::Alarm::Again) => {
+                        popup("again", None, &d.settings.screen);
+                        d.update_tray();
+                    }
+                    Some(recorder::Alarm::Hangs) => {
+                        crate::log::fault("Recorder watchdog: thread hung, restarting recorder");
+                        d.shared.quit.store(true, Ordering::Relaxed);
+                        d.thread.take();
+                        d.start_recorder();
+                        d.update_tray();
+                    }
+                    None => {}
+                }
+            }
+
+            if d.settings.updates {
+                let due = (!first_update_done && last_update.elapsed() >= Duration::from_secs(60))
+                    || last_update.elapsed() >= Duration::from_secs(24 * 3600);
+                if due {
+                    first_update_done = true;
+                    last_update = Instant::now();
+                    if let Ok(exe) = exe() {
+                        let _ = Command::new(exe).arg("--update").spawn();
+                    }
+                }
+            }
+        }
+    }
+
+    ipc_quit.store(true, Ordering::Relaxed);
+    if let Some(q) = d.mouse_quit.take() {
+        q.store(true, Ordering::Relaxed);
+    }
+    d.stop_recorder();
+    recorder::wait_for_saves(Duration::from_secs(10));
+    unsafe {
+        oc_kde_stop(d.kde);
+        drop(Box::from_raw(tx_ptr as *mut Sender<DaemonEvent>));
+    }
+    drop(lock_f);
+}

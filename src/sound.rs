@@ -1,0 +1,117 @@
+//! Two short sounds: a clip was saved, and a clip was not saved. They are calculated here, so there is no sound file.
+//! The popup process plays them via PipeWire (`pw-play`, falling back to `paplay` / `aplay`).
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+pub const RATE: usize = 48_000;
+
+/// Start in seconds, pitch in Hz, time until the note is quiet.
+type Note = (f32, f32, f32);
+
+/// Two light notes that go up: it worked.
+const SAVED: [Note; 2] = [(0.0, 659.3, 0.075), (0.080, 987.8, 0.120)];
+/// Two low notes that go down: it did not work.
+const FAILED: [Note; 2] = [(0.0, 311.1, 0.080), (0.130, 207.7, 0.150)];
+
+pub fn samples(notes: &[Note]) -> Vec<i16> {
+    let end = notes.iter().map(|n| n.0 + 5.5 * n.2).fold(0.0, f32::max);
+    let mut v = vec![0f32; (end * RATE as f32) as usize];
+    for (at, hz, long) in notes {
+        for (i, s) in v.iter_mut().enumerate().skip((at * RATE as f32) as usize) {
+            let t = i as f32 / RATE as f32 - at;
+            // Like a small wooden bar: the high parts are gone sooner. A soft start, so there is no click.
+            let part = |k: f32, loud: f32, fast: f32| loud * (std::f32::consts::TAU * hz * k * t).sin() * (-t * fast / long).exp();
+            *s += (t / 0.003).min(1.0) * (part(1.0, 1.0, 1.0) + part(2.0, 0.22, 2.2) + part(3.9, 0.16, 5.0));
+        }
+    }
+    let top = v.iter().fold(0f32, |a, b| a.max(b.abs()));
+    let n = v.len();
+    // The end goes to zero.
+    v.iter().enumerate().map(|(i, s)| (s / top * 0.34 * ((n - i) as f32 / 480.0).min(1.0) * 32767.0) as i16).collect()
+}
+
+/// A complete WAV file, one channel.
+#[allow(dead_code)]
+pub fn wav(ok: bool) -> Vec<u8> {
+    let data: Vec<u8> = samples(if ok { &SAVED } else { &FAILED }).iter().flat_map(|s| s.to_le_bytes()).collect();
+    let mut f = Vec::with_capacity(44 + data.len());
+    f.extend(b"RIFF");
+    f.extend((36 + data.len() as u32).to_le_bytes());
+    f.extend(b"WAVEfmt ");
+    f.extend(16u32.to_le_bytes());
+    for v in [1u16, 1] {
+        f.extend(v.to_le_bytes());
+    }
+    f.extend((RATE as u32).to_le_bytes());
+    f.extend((RATE as u32 * 2).to_le_bytes());
+    for v in [2u16, 16] {
+        f.extend(v.to_le_bytes());
+    }
+    f.extend(b"data");
+    f.extend((data.len() as u32).to_le_bytes());
+    f.extend(data);
+    f
+}
+
+fn play_blocking(ok: bool) {
+    let pcm: Vec<u8> = samples(if ok { &SAVED } else { &FAILED }).iter().flat_map(|s| s.to_le_bytes()).collect();
+    // Prefer pw-play (native PipeWire), then paplay, then aplay.
+    let mut child = Command::new("pw-play")
+        .args(["--raw", "--format=s16", "--rate=48000", "--channels=1", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .or_else(|_| {
+            Command::new("paplay")
+                .args(["--raw", "--format=s16le", "--rate=48000", "--channels=1"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        })
+        .or_else(|_| {
+            Command::new("aplay")
+                .args(["-q", "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "1"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        });
+    if let Ok(ref mut c) = child {
+        if let Some(mut stdin) = c.stdin.take() {
+            let _ = stdin.write_all(&pcm);
+        }
+        let _ = c.wait();
+    }
+}
+
+/// `wait`: return when the sound is over. Else it plays while the popup is there.
+pub fn play(ok: bool, wait: bool) {
+    if wait {
+        play_blocking(ok);
+    } else {
+        std::thread::spawn(move || play_blocking(ok));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sounds() {
+        for (ok, name) in [(true, "saved.wav"), (false, "failed.wav")] {
+            let s = samples(if ok { &SAVED } else { &FAILED });
+            let top = s.iter().map(|v| v.unsigned_abs()).max().unwrap();
+            assert!(s.len() < RATE && (10_000..12_000).contains(&top));
+            assert!(s[0].abs() < 50 && s[s.len() - 1].abs() < 50);
+            let f = wav(ok);
+            assert_eq!(f.len(), 44 + s.len() * 2);
+            if let Ok(d) = std::env::var("OPENCLIP_SOUNDS") {
+                std::fs::write(std::path::Path::new(&d).join(name), f).unwrap();
+            }
+        }
+    }
+}

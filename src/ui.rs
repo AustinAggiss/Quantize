@@ -1,0 +1,2333 @@
+//! The OpenClip window (`openclip --ui`): Library, Viewer, Editor, Settings, and Values.
+//! Runs as its own process so closing the UI frees 100% of UI RAM.
+//! Uses `winit` + `softbuffer` + `gfx::Canvas` (`tiny-skia` + embedded Funnel Display 400/600 & Tabler icons).
+//! Also implements `openclip --shots <out> <clips>` headless PNG verification of all views.
+
+#![allow(dead_code)]
+
+use crate::app::{self, autostart_is_on, set_autostart, PAUSED};
+use crate::cut::{self, Sound};
+use crate::dust::{Dust, Piece};
+use crate::gfx::*;
+use crate::media::{self, Clip, Player};
+use crate::motion::Motion;
+use crate::settings::{self, Settings, CORNERS, DATES, KEYS, PRESETS};
+use crate::{games, icons, screens, share, tidy, toast, update};
+
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
+use winit::window::{Fullscreen, Window, WindowId};
+
+pub const LENGTHS: [(u32, &str); 6] = [(15, "15 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min"), (600, "10 min")];
+const RATES: [(u32, &str); 3] = [(30, "30"), (60, "60"), (120, "120")];
+const SORTS: [(u32, &str); 5] = [(0, "Newest"), (1, "Oldest"), (2, "Longest"), (3, "Largest"), (4, "Name")];
+const HEIGHTS: [(u32, &str); 4] = [(0, "Screen"), (1440, "1440p"), (1080, "1080p"), (720, "720p")];
+const STRIP: usize = 12;
+
+const WIN: (f32, f32) = (1280.0, 773.0);
+const MIN: (f32, f32) = (1120.0, 683.0);
+const BAR: f32 = 44.0;
+const GAP: f32 = 10.0;
+const TOP: f32 = BAR + GAP;
+const HOVER: u32 = 0x1f1f1f;
+
+pub fn clock(s: f64) -> String {
+    let t = s.max(0.0).round() as u64;
+    if t >= 3600 {
+        format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
+    } else {
+        format!("{}:{:02}", t / 60, t % 60)
+    }
+}
+
+pub fn length_name(seconds: u32) -> String {
+    match seconds {
+        60 => "minute".into(),
+        s if s >= 60 && s % 60 == 0 => format!("{} minutes", s / 60),
+        s if s > 60 => format!("{}:{:02} minutes", s / 60, s % 60),
+        s => format!("{s} seconds"),
+    }
+}
+
+pub fn length_short(seconds: u32) -> String {
+    match (seconds / 60, seconds % 60) {
+        (0, s) => format!("{s} s"),
+        (m, 0) => format!("{m} min"),
+        (m, s) => format!("{m}:{s:02}"),
+    }
+}
+
+fn size_name(b: u64) -> String {
+    let mb = b as f64 / 1e6;
+    if mb >= 1000.0 {
+        format!("{:.2} GB", mb / 1000.0)
+    } else if mb >= 10.0 {
+        format!("{:.0} MB", mb)
+    } else {
+        format!("{:.1} MB", mb)
+    }
+}
+
+/// Respect KDE Plasma reduced-motion / animations-off setting (`AnimationDurationFactor=0` in kdeglobals).
+pub fn animations_enabled() -> bool {
+    let cfg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    if let Ok(text) = std::fs::read_to_string(cfg.join("kdeglobals")) {
+        for line in text.lines() {
+            if let Some(v) = line.trim().strip_prefix("AnimationDurationFactor=") {
+                if v.trim().parse::<f32>().map_or(false, |f| f <= 0.01) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Hash)]
+enum Page {
+    Library,
+    Viewer,
+    Editor,
+    Settings,
+    Values,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum Action {
+    Page(Page),
+    SaveClip,
+    ToggleRecord,
+    TogglePause,
+    ToggleFavFilter,
+    CycleSort,
+    GameFilter(Option<String>),
+    OpenClip(PathBuf),
+    EditClip(PathBuf),
+    ToggleFav(PathBuf),
+    CopyClip(PathBuf),
+    ShareDiscord(PathBuf),
+    RevealClip(PathBuf),
+    DeleteClips(Vec<PathBuf>),
+    ConfirmDelete,
+    CancelDelete,
+    UndoDelete,
+    SelectAll,
+    SelectNone,
+    // Viewer / Editor playback
+    PlayPause,
+    SeekBar,
+    StepSec(f64),
+    PrevClip,
+    NextClip,
+    ToggleMute,
+    ToggleFullscreen,
+    ToggleSidebar,
+    ToggleMixer,
+    DragTrimA,
+    DragTrimB,
+    DragGain,
+    ResetGain,
+    PartGain(usize, f32),
+    PartMute(usize),
+    CutSaveNew,
+    CutOverwrite,
+    // Settings
+    Preset(u32),
+    SetFps(u32),
+    FpsSlider,
+    SetHeight(u32),
+    QualitySlider,
+    KeyListen(usize),
+    KeyRemove(usize),
+    KeyAdd,
+    KeyLength(usize, u32),
+    KeyLengthSlider(usize),
+    KeyLengthEdit(usize),
+    RecordKeyListen,
+    RecordKeyClear,
+    CycleScreen,
+    ToggleDesktopAudio,
+    CycleSoundDev,
+    ToggleMic,
+    CycleMicDev,
+    MicVolSlider,
+    ToggleDisk,
+    ToggleNameToken(usize),
+    CycleDate,
+    ToggleFolders,
+    SetLimitGb(u32),
+    SetDiscordMb(u32),
+    ToggleDiscord,
+    TogglePopup,
+    SetCorner(u32),
+    ToggleSound,
+    ToggleAutostart,
+    ToggleUpdates,
+    ToggleLog,
+    OpenLogFolder,
+    BrowseFolder,
+    AddRunningGame(String, String),
+    RemoveGame(usize),
+    ToggleAddGameMenu,
+    CheckUpdate,
+    InstallUpdate,
+    SearchBox,
+    RenameClip(PathBuf),
+}
+
+struct Hit {
+    rect: R,
+    action: Action,
+}
+
+enum WorkerMsg {
+    Thumb(PathBuf, Option<Img>, Option<f64>),
+    Strip(PathBuf, Vec<Option<Img>>, Vec<f32>),
+    ExportDone(Result<String, String>, Option<PathBuf>),
+    UpdateState(update::State),
+}
+
+struct UndoEntry {
+    pairs: Vec<(PathBuf, PathBuf)>,
+    favs: Vec<PathBuf>,
+    page: Page,
+    clip: Option<PathBuf>,
+}
+
+struct Snip {
+    px: Vec<u8>,
+    w: usize,
+    h: usize,
+    a: f32,
+    b: f32,
+    t: f32,
+}
+
+struct UiState {
+    w: f32,
+    h: f32,
+    scale: f32,
+    page: Page,
+    settings: Settings,
+    autostart: bool,
+    clips: Vec<Clip>,
+    thumbs: HashMap<PathBuf, Img>,
+    thumb_req: HashSet<PathBuf>,
+    favorites: HashSet<PathBuf>,
+    selected: HashSet<PathBuf>,
+    fav_only: bool,
+    game_filter: Option<String>,
+    search: String,
+    search_focus: bool,
+    renaming: Option<(PathBuf, String)>,
+    editing_len: Option<(usize, String)>,
+
+    // Scroll offsets
+    lib_scroll: f32,
+    set_scroll: f32,
+
+    // Daemon status
+    daemon_state: isize,
+    filled_ms: u32,
+    size_kb: u32,
+    film_ms: u32,
+    stats_text: String,
+    last_ipc: Instant,
+
+    // Player & Editor
+    player: Option<Player>,
+    trim_a: f64,
+    trim_b: f64,
+    strip: Vec<Option<Img>>,
+    waveform: Vec<f32>,
+    strip_for: Option<PathBuf>,
+    mixer_open: bool,
+    fullscreen: bool,
+    dragging: Option<Action>,
+    drag_bar: R,
+
+    // Settings dynamic lists & capture
+    screens: Vec<screens::Screen>,
+    out_devs: Vec<(String, String)>,
+    mic_devs: Vec<(String, String)>,
+    listening_key: Option<Option<usize>>, // Some(Some(i)) = clip key i, Some(None) = record key
+    add_game_open: bool,
+    running_apps: Vec<(String, String)>,
+
+    // Delete confirmation, Dust animation, Undo, Snip, Banner, Export
+    confirm_delete: Option<Vec<PathBuf>>,
+    dust: Option<(Dust, bool)>, // (dust, reversing)
+    undo: Option<UndoEntry>,
+    snip: Option<Snip>,
+    banner: Option<(String, Instant, bool)>,
+    exporting: Option<String>,
+    update_state: update::State,
+
+    // Input & motion
+    mouse: (f32, f32),
+    mods: ModifiersState,
+    hits: Vec<Hit>,
+    mo: Motion,
+    tx: Sender<WorkerMsg>,
+    rx: Receiver<WorkerMsg>,
+    need_fullscreen: Option<bool>,
+}
+
+impl UiState {
+    fn new(updated: bool, still: bool) -> Self {
+        let s = Settings::load();
+        let (tx, rx) = channel();
+        let favs: HashSet<PathBuf> = settings::read_text(&Settings::favorites_path())
+            .unwrap_or_default()
+            .lines()
+            .map(PathBuf::from)
+            .collect();
+        let mut st = UiState {
+            w: WIN.0,
+            h: WIN.1,
+            scale: 1.0,
+            page: Page::Library,
+            settings: s,
+            autostart: autostart_is_on(),
+            clips: vec![],
+            thumbs: HashMap::new(),
+            thumb_req: HashSet::new(),
+            favorites: favs,
+            selected: HashSet::new(),
+            fav_only: false,
+            game_filter: None,
+            search: String::new(),
+            search_focus: false,
+            renaming: None,
+            editing_len: None,
+            lib_scroll: 0.0,
+            set_scroll: 0.0,
+            daemon_state: 0,
+            filled_ms: 0,
+            size_kb: 0,
+            film_ms: 0,
+            stats_text: String::new(),
+            last_ipc: Instant::now() - Duration::from_secs(10),
+            player: None,
+            trim_a: 0.0,
+            trim_b: 1.0,
+            strip: vec![],
+            waveform: vec![],
+            strip_for: None,
+            mixer_open: false,
+            fullscreen: false,
+            dragging: None,
+            drag_bar: R::default(),
+            screens: screens::list(),
+            out_devs: crate::audio::devices(false),
+            mic_devs: crate::audio::devices(true),
+            listening_key: None,
+            add_game_open: false,
+            running_apps: vec![],
+            confirm_delete: None,
+            dust: None,
+            undo: None,
+            snip: None,
+            banner: updated.then(|| (format!("Updated to OpenClip {}", update::VERSION), Instant::now(), false)),
+            exporting: None,
+            update_state: update::State::Unknown,
+            mouse: (-1.0, -1.0),
+            mods: ModifiersState::empty(),
+            hits: vec![],
+            mo: Motion::new(still),
+            tx,
+            rx,
+            need_fullscreen: None,
+        };
+        st.rescan();
+        st.poll_daemon();
+        st
+    }
+
+    fn rescan(&mut self) {
+        let root = self.settings.folder.clone();
+        let mut clips = media::scan(&root);
+        for c in &mut clips {
+            c.game = Some(games::of_clip(&c.path, &root));
+            if c.len.is_none() {
+                c.len = media::seconds(&c.path);
+            }
+        }
+        self.clips = clips;
+        self.sort_clips();
+    }
+
+    fn sort_clips(&mut self) {
+        match self.settings.sort {
+            1 => self.clips.sort_by(|a, b| a.time.cmp(&b.time)),
+            2 => self.clips.sort_by(|a, b| b.len.unwrap_or(0.0).total_cmp(&a.len.unwrap_or(0.0))),
+            3 => self.clips.sort_by(|a, b| b.bytes.cmp(&a.bytes)),
+            4 => self.clips.sort_by(|a, b| a.name().to_lowercase().cmp(&b.name().to_lowercase())),
+            _ => self.clips.sort_by(|a, b| b.time.cmp(&a.time)),
+        }
+    }
+
+    fn visible_clips(&self) -> Vec<Clip> {
+        let q = self.search.trim().to_lowercase();
+        self.clips
+            .iter()
+            .filter(|c| {
+                if self.fav_only && !self.favorites.contains(&c.path) {
+                    return false;
+                }
+                if let Some(ref gf) = self.game_filter {
+                    if c.game.as_deref() != Some(gf.as_str()) {
+                        return false;
+                    }
+                }
+                if !q.is_empty() {
+                    let hit = c.name().to_lowercase().contains(&q)
+                        || c.game.as_deref().unwrap_or("").to_lowercase().contains(&q);
+                    if !hit {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn save_settings(&mut self) {
+        let _ = self.settings.save();
+        let _ = app::ipc_send("RELOAD");
+    }
+
+    fn save_favorites(&self) {
+        let text: String = self.favorites.iter().map(|p| format!("{}\n", p.display())).collect();
+        let _ = settings::write_whole(&Settings::favorites_path(), &text);
+    }
+
+    fn notify(&mut self, msg: impl Into<String>, bad: bool) {
+        self.banner = Some((msg.into(), Instant::now(), bad));
+    }
+
+    fn poll_daemon(&mut self) {
+        let (st, filled, sz, film, _, _) = app::ipc_status();
+        self.daemon_state = st;
+        self.filled_ms = filled;
+        self.size_kb = sz;
+        self.film_ms = film;
+        if self.page == Page::Values {
+            self.stats_text = app::ipc_stats();
+        }
+        self.last_ipc = Instant::now();
+    }
+
+    fn request_thumb(&mut self, path: &Path) {
+        if self.thumbs.contains_key(path) || self.thumb_req.contains(path) {
+            return;
+        }
+        self.thumb_req.insert(path.to_path_buf());
+        let p = path.to_path_buf();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let (img, dur) = media::thumb(&p, 360);
+            let _ = tx.send(WorkerMsg::Thumb(p, img, dur));
+        });
+    }
+
+    fn open_clip(&mut self, path: PathBuf, edit: bool) {
+        if let Some(pl) = Player::open(&path, self.settings.volume as f32 / 100.0) {
+            self.trim_a = 0.0;
+            self.trim_b = pl.duration;
+            self.player = Some(pl);
+            self.page = if edit { Page::Editor } else { Page::Viewer };
+            self.mixer_open = false;
+            if edit {
+                self.load_strip(&path);
+            }
+        } else {
+            self.notify("Could not open clip", true);
+        }
+    }
+
+    fn load_strip(&mut self, path: &Path) {
+        if self.strip_for.as_deref() == Some(path) {
+            return;
+        }
+        self.strip_for = Some(path.to_path_buf());
+        self.strip = vec![None; STRIP];
+        self.waveform = vec![0.0; 120];
+        let p = path.to_path_buf();
+        let dur = self.player.as_ref().map_or(10.0, |pl| pl.duration);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let wf = media::waveform(&p, 120);
+            let mut imgs = Vec::with_capacity(STRIP);
+            for i in 0..STRIP {
+                let t = (i as f64 + 0.5) * dur / STRIP as f64;
+                imgs.push(media::thumb_at(&p, 180, t).0);
+            }
+            let _ = tx.send(WorkerMsg::Strip(p, imgs, wf));
+        });
+    }
+
+    fn poll_worker(&mut self) -> bool {
+        let mut dirty = false;
+        while let Ok(msg) = self.rx.try_recv() {
+            dirty = true;
+            match msg {
+                WorkerMsg::Thumb(p, img, dur) => {
+                    if let Some(i) = img {
+                        self.thumbs.insert(p.clone(), i);
+                    }
+                    if let Some(d) = dur {
+                        if let Some(c) = self.clips.iter_mut().find(|c| c.path == p) {
+                            c.len = Some(d);
+                        }
+                    }
+                }
+                WorkerMsg::Strip(p, imgs, wf) => {
+                    if self.strip_for.as_deref() == Some(p.as_path()) {
+                        self.strip = imgs;
+                        self.waveform = wf;
+                    }
+                }
+                WorkerMsg::ExportDone(res, new_path) => {
+                    self.exporting = None;
+                    match res {
+                        Ok(msg) => {
+                            self.notify(msg, false);
+                            self.rescan();
+                            if let Some(p) = new_path {
+                                self.open_clip(p, self.page == Page::Editor);
+                            }
+                        }
+                        Err(e) => self.notify(e, true),
+                    }
+                }
+                WorkerMsg::UpdateState(st) => {
+                    self.update_state = st;
+                }
+            }
+        }
+        dirty
+    }
+
+    fn start_export_cut(&mut self, overwrite: bool, canvas: &Canvas) {
+        let Some(ref pl) = self.player else { return };
+        if self.exporting.is_some() { return; }
+        let src = pl.path.clone();
+        let (a, b) = (self.trim_a, self.trim_b);
+        let how = Sound {
+            gain: pl.gain,
+            parts: pl.part_gains,
+            only_mix: false,
+            no_video: false,
+            bitrate: 0,
+        };
+        let dur = pl.duration.max(0.01);
+        // Capture Snip animation snapshot of timeline
+        let tl = r(if self.settings.column { 260.0 } else { 20.0 }, self.h - 150.0, self.w - if self.settings.column { 290.0 } else { 50.0 }, 84.0);
+        let (px, sw, sh) = canvas.grab_piece(tl);
+        if sw > 0 && sh > 0 {
+            self.snip = Some(Snip { px, w: sw, h: sh, a: (a / dur) as f32, b: (b / dur) as f32, t: 0.0 });
+        }
+
+        self.exporting = Some("Saving cut...".into());
+        let tx = self.tx.clone();
+        let game = games::label(&src);
+        std::thread::spawn(move || {
+            let out = if overwrite {
+                src.with_extension("oc-ow.mp4")
+            } else {
+                let stem = src.file_stem().unwrap_or_default().to_string_lossy();
+                let mut cand = src.with_file_name(format!("{stem} (cut).mp4"));
+                let mut i = 2;
+                while cand.exists() {
+                    cand = src.with_file_name(format!("{stem} (cut {i}).mp4"));
+                    i += 1;
+                }
+                cand
+            };
+            let res = cut::cut(&src, &out, a, b, &how);
+            match res {
+                Ok(()) => {
+                    let final_path = if overwrite {
+                        if std::fs::rename(&out, &src).is_ok() { src } else { out }
+                    } else {
+                        out
+                    };
+                    if let Some(g) = game {
+                        let _ = games::set(&final_path, &g);
+                    }
+                    let _ = tx.send(WorkerMsg::ExportDone(
+                        Ok(if overwrite { "Clip overwritten".into() } else { "Cut saved as new clip".into() }),
+                        Some(final_path),
+                    ));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&out);
+                    let _ = tx.send(WorkerMsg::ExportDone(Err(format!("Cut failed: {e}")), None));
+                }
+            }
+        });
+    }
+
+    fn start_share_discord(&mut self, path: PathBuf) {
+        if self.exporting.is_some() { return; }
+        let (a, b, how) = if let Some(ref pl) = self.player.as_ref().filter(|p| p.path == path) {
+            (
+                if self.page == Page::Editor { self.trim_a } else { 0.0 },
+                if self.page == Page::Editor { self.trim_b } else { pl.duration },
+                Sound { gain: pl.gain, parts: pl.part_gains, only_mix: true, no_video: false, bitrate: 0 },
+            )
+        } else {
+            (0.0, 1e9, Sound::SAME)
+        };
+        let mb = self.settings.discord_mb;
+        self.exporting = Some(format!("Preparing for Discord ({mb} MB)..."));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            match share::small(&path, a, b, &how, mb, &|_| {}) {
+                Ok((out, _lost)) => {
+                    let copied = media::copy_files_to_clipboard(&[out.clone()]);
+                    let msg = if copied {
+                        format!("Copied for Discord ({:.1} MB)", std::fs::metadata(&out).map_or(0.0, |m| m.len() as f64 / 1e6))
+                    } else {
+                        format!("Saved Discord copy to {}", out.display())
+                    };
+                    let _ = tx.send(WorkerMsg::ExportDone(Ok(msg), None));
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerMsg::ExportDone(Err(format!("Discord copy failed: {e}")), None));
+                }
+            }
+        });
+    }
+
+    fn execute(&mut self, act: Action, canvas: &Canvas) {
+        match act {
+            Action::Page(p) => {
+                if p == Page::Library {
+                    self.player = None;
+                }
+                self.page = p;
+                if p == Page::Values {
+                    self.stats_text = app::ipc_stats();
+                } else if p == Page::Settings {
+                    self.screens = screens::list();
+                    self.out_devs = crate::audio::devices(false);
+                    self.mic_devs = crate::audio::devices(true);
+                }
+            }
+            Action::SaveClip => {
+                let _ = app::ipc_send("SAVE");
+                self.notify("Saving clip...", false);
+            }
+            Action::ToggleRecord => {
+                let _ = app::ipc_send("RECORD");
+                self.poll_daemon();
+            }
+            Action::TogglePause => {
+                let _ = app::ipc_send("PAUSE");
+                self.poll_daemon();
+            }
+            Action::ToggleFavFilter => self.fav_only = !self.fav_only,
+            Action::CycleSort => {
+                self.settings.sort = (self.settings.sort + 1) % SORTS.len() as u32;
+                self.sort_clips();
+                self.save_settings();
+            }
+            Action::GameFilter(g) => {
+                self.game_filter = g;
+                self.lib_scroll = 0.0;
+            }
+            Action::OpenClip(p) => {
+                if self.mods.control_key() && self.page == Page::Library {
+                    if !self.selected.remove(&p) {
+                        self.selected.insert(p);
+                    }
+                } else {
+                    self.selected.clear();
+                    self.open_clip(p, false);
+                }
+            }
+            Action::EditClip(p) => self.open_clip(p, true),
+            Action::ToggleFav(p) => {
+                if !self.favorites.remove(&p) {
+                    self.favorites.insert(p);
+                }
+                self.save_favorites();
+            }
+            Action::CopyClip(p) => {
+                if media::copy_files_to_clipboard(&[p]) {
+                    self.notify("Clip copied to clipboard", false);
+                } else {
+                    self.notify("Install wl-clipboard or xclip to copy files", true);
+                }
+            }
+            Action::ShareDiscord(p) => self.start_share_discord(p),
+            Action::RevealClip(p) => media::reveal_in_file_manager(&p),
+            Action::DeleteClips(paths) => {
+                if !paths.is_empty() {
+                    self.confirm_delete = Some(paths);
+                }
+            }
+            Action::CancelDelete => self.confirm_delete = None,
+            Action::ConfirmDelete => {
+                if let Some(paths) = self.confirm_delete.take() {
+                    // Build Dust animation from panel area
+                    let area = r(GAP, TOP, self.w - 2.0 * GAP, self.h - TOP - GAP);
+                    let (px, pw, ph) = canvas.grab_piece(area);
+                    if pw > 0 && ph > 0 {
+                        let piece = Piece { px, w: pw, h: ph, x: area.x * self.scale, y: area.y * self.scale };
+                        if let Some(d) = Dust::new(vec![piece], (self.w * self.scale, self.h * self.scale), r(0.0, 0.0, self.w * self.scale, self.h * self.scale), self.scale) {
+                            self.dust = Some((d, false));
+                        }
+                    }
+                    let was_page = self.page;
+                    let was_clip = self.player.as_ref().map(|p| p.path.clone());
+                    let favs_had: Vec<PathBuf> = paths.iter().filter(|p| self.favorites.contains(*p)).cloned().collect();
+                    let (moved, trashed) = media::recycle(&paths, false);
+                    let pairs: Vec<(PathBuf, PathBuf)> = moved.into_iter().zip(trashed).collect();
+                    if !pairs.is_empty() {
+                        for (orig, _) in &pairs {
+                            self.favorites.remove(orig);
+                            self.selected.remove(orig);
+                        }
+                        self.save_favorites();
+                        if was_clip.as_ref().map_or(false, |c| pairs.iter().any(|(o, _)| o == c)) {
+                            self.player = None;
+                            self.page = Page::Library;
+                        }
+                        self.undo = Some(UndoEntry { pairs, favs: favs_had, page: was_page, clip: was_clip });
+                        self.rescan();
+                        self.notify("Moved to Trash — Ctrl+Z to undo", false);
+                    }
+                }
+            }
+            Action::UndoDelete => {
+                if let Some(u) = self.undo.take() {
+                    let restored = media::restore(&u.pairs);
+                    if !restored.is_empty() {
+                        for f in u.favs { self.favorites.insert(f); }
+                        self.save_favorites();
+                        if let Some((ref mut d, ref mut back)) = self.dust {
+                            *back = true;
+                            d.rest();
+                        }
+                        self.rescan();
+                        if let Some(c) = u.clip {
+                            if u.page != Page::Library && c.exists() {
+                                self.open_clip(c, u.page == Page::Editor);
+                            }
+                        }
+                        self.notify("Restored from Trash", false);
+                    }
+                }
+            }
+            Action::SelectAll => {
+                for c in self.visible_clips() {
+                    self.selected.insert(c.path);
+                }
+            }
+            Action::SelectNone => self.selected.clear(),
+            Action::PlayPause => {
+                if let Some(ref mut pl) = self.player {
+                    let p = !pl.playing;
+                    pl.set_playing(p);
+                }
+            }
+            Action::StepSec(dt) => {
+                if let Some(ref mut pl) = self.player {
+                    let t = pl.pos + dt;
+                    pl.seek(t);
+                }
+            }
+            Action::PrevClip | Action::NextClip => {
+                let vis = self.visible_clips();
+                if let Some(cur) = self.player.as_ref().map(|p| p.path.clone()) {
+                    if let Some(idx) = vis.iter().position(|c| c.path == cur) {
+                        let next_i = if matches!(act, Action::PrevClip) {
+                            idx.saturating_sub(1)
+                        } else {
+                            (idx + 1).min(vis.len().saturating_sub(1))
+                        };
+                        if next_i != idx {
+                            self.open_clip(vis[next_i].path.clone(), self.page == Page::Editor);
+                        }
+                    }
+                }
+            }
+            Action::ToggleMute => {
+                if let Some(ref mut pl) = self.player {
+                    pl.muted = !pl.muted;
+                    pl.sync_audio(None);
+                }
+            }
+            Action::ToggleFullscreen => {
+                self.fullscreen = !self.fullscreen;
+                self.need_fullscreen = Some(self.fullscreen);
+            }
+            Action::ToggleSidebar => {
+                self.settings.column = !self.settings.column;
+                self.save_settings();
+            }
+            Action::ToggleMixer => self.mixer_open = !self.mixer_open,
+            Action::ResetGain => {
+                if let Some(ref mut pl) = self.player {
+                    pl.gain = 1.0;
+                    pl.sync_audio(None);
+                }
+            }
+            Action::PartGain(i, g) => {
+                if let Some(ref mut pl) = self.player {
+                    pl.part_gains[i] = g.clamp(0.0, 2.0);
+                    pl.sync_audio(None);
+                }
+            }
+            Action::PartMute(i) => {
+                if let Some(ref mut pl) = self.player {
+                    pl.part_gains[i] = if pl.part_gains[i] > 0.01 { 0.0 } else { 1.0 };
+                    pl.sync_audio(None);
+                }
+            }
+            Action::CutSaveNew => self.start_export_cut(false, canvas),
+            Action::CutOverwrite => self.start_export_cut(true, canvas),
+            // Settings actions
+            Action::Preset(id) => {
+                if let Some(&(_, _, h, fps, q)) = PRESETS.iter().find(|p| p.0 == id) {
+                    self.settings.height = h;
+                    self.settings.fps = fps;
+                    self.settings.quality = q;
+                    self.save_settings();
+                }
+            }
+            Action::SetFps(f) => { self.settings.fps = f.clamp(10, 240); self.save_settings(); }
+            Action::SetHeight(h) => { self.settings.height = h; self.save_settings(); }
+            Action::KeyListen(i) => self.listening_key = Some(Some(i)),
+            Action::RecordKeyListen => self.listening_key = Some(None),
+            Action::RecordKeyClear => { self.settings.record_vk = 0; self.settings.record_mods = 0; self.save_settings(); }
+            Action::KeyRemove(i) => {
+                let mut k = self.settings.keys();
+                if k.len() > 1 && i < k.len() {
+                    k.remove(i);
+                    self.settings.set_keys(k);
+                    self.save_settings();
+                }
+            }
+            Action::KeyAdd => {
+                if let Some(nk) = self.settings.next_key() {
+                    self.settings.more.push(nk);
+                    self.save_settings();
+                }
+            }
+            Action::KeyLength(i, sec) => {
+                let mut k = self.settings.keys();
+                if let Some(x) = k.get_mut(i) {
+                    x.seconds = sec.clamp(5, 600);
+                    self.settings.set_keys(k);
+                    self.save_settings();
+                }
+            }
+            Action::CycleScreen => {
+                let mut opts = vec![String::new()];
+                opts.extend(self.screens.iter().map(|s| s.id.clone()));
+                let pos = opts.iter().position(|x| x == &self.settings.screen).unwrap_or(0);
+                self.settings.screen = opts[(pos + 1) % opts.len()].clone();
+                self.save_settings();
+            }
+            Action::ToggleDesktopAudio => { self.settings.desktop_audio = !self.settings.desktop_audio; self.save_settings(); }
+            Action::CycleSoundDev => {
+                let mut opts = vec![String::new()];
+                opts.extend(self.out_devs.iter().map(|d| d.0.clone()));
+                let pos = opts.iter().position(|x| x == &self.settings.sound_device).unwrap_or(0);
+                self.settings.sound_device = opts[(pos + 1) % opts.len()].clone();
+                self.save_settings();
+            }
+            Action::ToggleMic => { self.settings.mic = !self.settings.mic; self.save_settings(); }
+            Action::CycleMicDev => {
+                let mut opts = vec![String::new()];
+                opts.extend(self.mic_devs.iter().map(|d| d.0.clone()));
+                let pos = opts.iter().position(|x| x == &self.settings.mic_device).unwrap_or(0);
+                self.settings.mic_device = opts[(pos + 1) % opts.len()].clone();
+                self.save_settings();
+            }
+            Action::ToggleDisk => { self.settings.disk = !self.settings.disk; self.save_settings(); }
+            Action::ToggleNameToken(i) => {
+                let (text, mut on) = settings::name_parts(&self.settings.name);
+                on[i] = !on[i];
+                let p = settings::name_pattern(&text, on);
+                if !p.is_empty() {
+                    self.settings.name = p;
+                    self.save_settings();
+                }
+            }
+            Action::CycleDate => { self.settings.date = (self.settings.date + 1) % DATES.len() as u32; self.save_settings(); }
+            Action::ToggleFolders => { self.settings.folders = !self.settings.folders; self.save_settings(); }
+            Action::SetLimitGb(gb) => { self.settings.limit_gb = gb; self.save_settings(); }
+            Action::SetDiscordMb(mb) => { self.settings.discord_mb = mb; self.save_settings(); }
+            Action::ToggleDiscord => { self.settings.discord = !self.settings.discord; self.save_settings(); }
+            Action::TogglePopup => { self.settings.popup = !self.settings.popup; self.save_settings(); }
+            Action::SetCorner(c) => { self.settings.corner = c.min(3); self.save_settings(); }
+            Action::ToggleSound => { self.settings.sound = !self.settings.sound; self.save_settings(); }
+            Action::ToggleAutostart => {
+                set_autostart(!self.autostart);
+                self.autostart = autostart_is_on();
+            }
+            Action::ToggleUpdates => { self.settings.updates = !self.settings.updates; self.save_settings(); }
+            Action::ToggleLog => {
+                self.settings.log = !self.settings.log;
+                crate::log::set(self.settings.log);
+                self.save_settings();
+            }
+            Action::OpenLogFolder => {
+                if let Some(p) = crate::log::path().parent() {
+                    let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+                }
+            }
+            Action::BrowseFolder => {
+                if let Some(f) = media::pick_folder(&self.settings.folder) {
+                    self.settings.folder = f;
+                    self.save_settings();
+                    self.rescan();
+                }
+            }
+            Action::ToggleAddGameMenu => {
+                self.add_game_open = !self.add_game_open;
+                if self.add_game_open {
+                    self.running_apps = games::running_apps();
+                }
+            }
+            Action::AddRunningGame(exe, name) => {
+                self.settings.games.push((exe, name));
+                self.add_game_open = false;
+                self.save_settings();
+            }
+            Action::RemoveGame(i) => {
+                if i < self.settings.games.len() {
+                    self.settings.games.remove(i);
+                    self.save_settings();
+                }
+            }
+            Action::CheckUpdate => {
+                self.update_state = update::State::Asking;
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(WorkerMsg::UpdateState(update::look()));
+                });
+            }
+            Action::InstallUpdate => {
+                if let Some(v) = self.update_state.version().map(|s| s.to_string()) {
+                    let st = self.daemon_state;
+                    self.update_state = update::State::Loading(v.clone(), 0.2);
+                    std::thread::spawn(move || {
+                        if update::install(&v, &|_| {}) {
+                            update::restart(st);
+                        }
+                    });
+                }
+            }
+            Action::SearchBox => self.search_focus = true,
+            Action::RenameClip(p) => {
+                let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                self.renaming = Some((p, stem));
+            }
+            Action::KeyLengthEdit(i) => {
+                if let Some(k) = self.settings.keys().get(i) {
+                    self.editing_len = Some((i, fmt_len(k.seconds)));
+                }
+            }
+            Action::SeekBar
+            | Action::DragTrimA
+            | Action::DragTrimB
+            | Action::DragGain
+            | Action::QualitySlider
+            | Action::MicVolSlider
+            | Action::FpsSlider
+            | Action::KeyLengthSlider(_) => {}
+        }
+    }
+
+    // ---------------------------------------------------------------- Drawing
+
+    fn hit(&mut self, rect: R, action: Action) -> bool {
+        let hov = rect.has(self.mouse.0, self.mouse.1);
+        self.hits.push(Hit { rect, action });
+        hov
+    }
+
+    fn btn(&mut self, c: &mut Canvas, b: R, label: &str, icon: Option<&str>, active: bool, primary: bool, act: Action) {
+        let hov = self.hit(b, act);
+        let h = self.mo.on(("btn", b.x as i32, b.y as i32, label), hov, 28.0);
+        if primary {
+            c.fill(b, 8.0, mix(WHITE, C(0xe2e2e2, 1.0), h));
+            let tc = INK;
+            if let Some(ic) = icon {
+                c.icon(ic, r(b.x + 8.0, b.y, 18.0, b.h), 15.0, tc);
+                c.text(label, r(b.x + 28.0, b.y, b.w - 34.0, b.h), 13.0, true, Al::L, tc);
+            } else {
+                c.text(label, b, 13.0, true, Al::C, tc);
+            }
+        } else {
+            let bg = if active { C(0x282828, 1.0) } else { mix(C(0x161616, 1.0), C(HOVER, 1.0), h) };
+            c.fill(b, 8.0, bg);
+            c.ring(b.grow(-0.5), 7.5, if active { wa(0.28) } else { wa(0.10 + 0.08 * h) }, 1.0);
+            let tc = if active { WHITE } else { TEXT };
+            if let Some(ic) = icon {
+                if label.is_empty() {
+                    c.icon(ic, b, 16.0, tc);
+                } else {
+                    c.icon(ic, r(b.x + 8.0, b.y, 18.0, b.h), 15.0, tc);
+                    c.text(label, r(b.x + 28.0, b.y, b.w - 34.0, b.h), 12.5, active, Al::L, tc);
+                }
+            } else {
+                c.text(label, b, 12.5, active, Al::C, tc);
+            }
+        }
+    }
+
+    fn toggle(&mut self, c: &mut Canvas, b: R, on: bool, act: Action) {
+        let _hov = self.hit(b, act);
+        let k = self.mo.on(("tog", b.x as i32, b.y as i32), on, 40.0);
+        c.fill(b, b.h * 0.5, mix(C(0x222222, 1.0), WHITE, k));
+        c.ring(b.grow(-0.5), b.h * 0.5, wa(0.14), 1.0);
+        let rad = b.h * 0.5 - 3.0;
+        let cx = b.x + 3.0 + rad + k * (b.w - b.h);
+        c.circle(cx, b.y + b.h * 0.5, rad, mix(SUB, INK, k));
+    }
+
+    fn draw(&mut self, c: &mut Canvas) {
+        self.mo.frame();
+        self.hits.clear();
+        c.clear(FRAME);
+
+        if !self.fullscreen {
+            self.draw_titlebar(c);
+        }
+
+        let main = if self.fullscreen {
+            r(0.0, 0.0, self.w, self.h)
+        } else {
+            r(GAP, TOP, self.w - 2.0 * GAP, self.h - TOP - GAP)
+        };
+        c.fill(main, if self.fullscreen { 0.0 } else { 12.0 }, PANEL);
+        if !self.fullscreen {
+            c.edge(main, 12.0, wa(0.10), wa(0.04));
+        }
+
+        match self.page {
+            Page::Library => self.draw_library(c, main),
+            Page::Viewer => self.draw_viewer(c, main),
+            Page::Editor => self.draw_editor(c, main),
+            Page::Settings => self.draw_settings(c, main),
+            Page::Values => self.draw_values(c, main),
+        }
+
+        // Dust delete / undo animation overlay
+        if let Some((ref mut dust, back)) = self.dust {
+            let dt = self.mo.step().max(0.008);
+            if back {
+                if !dust.back(dt) {
+                    self.dust = None;
+                } else {
+                    dust.draw(c);
+                    self.mo.busy = true;
+                }
+            } else {
+                dust.t += dt;
+                dust.draw(c);
+                if dust.ends() {
+                    dust.rest();
+                } else {
+                    self.mo.busy = true;
+                }
+            }
+        }
+
+        // Export progress bar
+        if let Some(ref label) = self.exporting {
+            let bw = 260.0;
+            let bx = r(self.w - bw - 22.0, self.h - 54.0, bw, 36.0);
+            c.shadow(bx, 10.0, 12.0, 0.5);
+            c.fill(bx, 10.0, C(0x1a1a1a, 0.98));
+            c.ring(bx.grow(-0.5), 9.5, wa(0.18), 1.0);
+            c.text(label, bx.grow(-10.0), 12.5, true, Al::C, WHITE);
+        }
+
+        // Banner toast inside window
+        if let Some((ref msg, t, bad)) = self.banner.clone() {
+            if t.elapsed() < Duration::from_secs(4) {
+                let tw = (c.measure(msg, 12.5, false) + 32.0).clamp(160.0, 460.0);
+                let bx = r((self.w - tw) * 0.5, self.h - 52.0, tw, 34.0);
+                c.shadow(bx, 10.0, 12.0, 0.55);
+                c.fill(bx, 10.0, if bad { C(0x321413, 0.98) } else { C(0x1b1b1b, 0.98) });
+                c.ring(bx.grow(-0.5), 9.5, if bad { C(RED.0, 0.6) } else { wa(0.20) }, 1.0);
+                c.text(msg, bx, 12.5, false, Al::C, if bad { RED } else { TEXT });
+            } else {
+                self.banner = None;
+            }
+        }
+
+        // Delete confirmation dialog
+        if let Some(ref paths) = self.confirm_delete.clone() {
+            c.fill(r(0.0, 0.0, self.w, self.h), 0.0, C(0x000000, 0.55));
+            let dlg = r((self.w - 360.0) * 0.5, (self.h - 160.0) * 0.5, 360.0, 160.0);
+            c.shadow(dlg, 14.0, 20.0, 0.7);
+            c.fill(dlg, 14.0, C(0x161616, 1.0));
+            c.ring(dlg.grow(-0.5), 13.5, wa(0.18), 1.0);
+            let title = if paths.len() == 1 {
+                "Move clip to Trash?".into()
+            } else {
+                format!("Move {} clips to Trash?", paths.len())
+            };
+            c.text(&title, r(dlg.x + 20.0, dlg.y + 22.0, dlg.w - 40.0, 24.0), 15.0, true, Al::L, TEXT);
+            c.text("Press Ctrl+Z afterwards to restore.", r(dlg.x + 20.0, dlg.y + 52.0, dlg.w - 40.0, 20.0), 12.5, false, Al::L, SUB);
+            self.btn(c, r(dlg.right() - 210.0, dlg.bottom() - 52.0, 90.0, 34.0), "Cancel", None, false, false, Action::CancelDelete);
+            self.btn(c, r(dlg.right() - 110.0, dlg.bottom() - 52.0, 90.0, 34.0), "Delete", Some(icons::TRASH), false, true, Action::ConfirmDelete);
+        }
+    }
+
+    fn draw_titlebar(&mut self, c: &mut Canvas) {
+        // Brand mark + title
+        c.circle(26.0, 24.0, 6.5, if self.daemon_state == 2 { WHITE } else { DIM });
+        c.text("OpenClip", r(40.0, 11.0, 110.0, 26.0), 15.5, true, Al::L, TEXT);
+
+        // Navigation tabs (Library, Editor, Settings)
+        let nav_x = 148.0;
+        self.btn(c, r(nav_x, 9.0, 94.0, 28.0), "Library", Some(icons::MOVIE), matches!(self.page, Page::Library | Page::Viewer), false, Action::Page(Page::Library));
+        if self.player.is_some() {
+            self.btn(c, r(nav_x + 102.0, 9.0, 86.0, 28.0), "Editor", Some(icons::SCISSORS), self.page == Page::Editor, false, Action::Page(Page::Editor));
+        }
+        let set_x = if self.player.is_some() { nav_x + 196.0 } else { nav_x + 102.0 };
+        self.btn(c, r(set_x, 9.0, 98.0, 28.0), "Settings", Some(icons::SETTINGS), matches!(self.page, Page::Settings | Page::Values), false, Action::Page(Page::Settings));
+
+        // Animated morphing status Pill on the right
+        let filming = self.film_ms > 0;
+        let on = self.daemon_state == 2;
+        let paused = self.daemon_state == PAUSED;
+        let pill_txt = if filming {
+            format!("REC {}", clock((self.film_ms / 1000) as f64))
+        } else if on {
+            format!("Replay · {}s", self.filled_ms / 1000)
+        } else if paused {
+            "Paused".into()
+        } else if self.daemon_state == 3 {
+            "No picture".into()
+        } else {
+            "Daemon off".into()
+        };
+        let pw_target = (c.measure(&pill_txt, 12.5, true) + 42.0).max(106.0);
+        let pw = self.mo.px("pill_w", pw_target, 35.0);
+        let px = self.w - pw - 220.0;
+        let pill = r(px, 9.0, pw, 28.0);
+        c.fill(pill, 14.0, if filming { C(0x3a1413, 1.0) } else { C(0x161616, 1.0) });
+        c.ring(pill.grow(-0.5), 13.5, if filming { C(RED.0, 0.55) } else { wa(0.14) }, 1.0);
+        c.circle(pill.x + 14.0, pill.y + 14.0, 4.0, if filming { RED } else if on { WHITE } else { DIM });
+        c.text(&pill_txt, r(pill.x + 24.0, pill.y, pill.w - 30.0, pill.h), 12.5, true, Al::L, if filming { RED } else { TEXT });
+
+        // Quick action buttons: Save Clip, Record, Pause
+        let rx = self.w - 210.0;
+        self.btn(c, r(rx, 9.0, 96.0, 28.0), "Save clip", Some(icons::MOVIE), false, on, Action::SaveClip);
+        self.btn(c, r(rx + 102.0, 9.0, 44.0, 28.0), "", Some(if filming { icons::PLAYER_STOP } else { icons::PLAYER_RECORD }), filming, false, Action::ToggleRecord);
+        self.btn(c, r(rx + 152.0, 9.0, 44.0, 28.0), "", Some(if paused { icons::PLAYER_PLAY } else { icons::PLAYER_PAUSE }), paused, false, Action::TogglePause);
+    }
+
+    fn draw_library(&mut self, c: &mut Canvas, area: R) {
+        let pad = 18.0;
+        let top_y = area.y + pad;
+
+        // Search box
+        let sb = r(area.x + pad, top_y, 260.0, 32.0);
+        let _hov = self.hit(sb, Action::SearchBox);
+        c.sunk(sb, 8.0);
+        if self.search_focus {
+            c.ring(sb.grow(-0.5), 7.5, wa(0.35), 1.0);
+        }
+        c.icon(icons::SEARCH, r(sb.x + 8.0, sb.y, 18.0, sb.h), 15.0, SUB);
+        let stxt = if self.search.is_empty() { "Search clips (Ctrl+F)" } else { &self.search };
+        c.text(stxt, r(sb.x + 30.0, sb.y, sb.w - 38.0, sb.h), 12.5, false, Al::L, if self.search.is_empty() { DIM } else { TEXT });
+
+        // Favorites toggle + Sort dropdown + Multi-select controls
+        self.btn(c, r(sb.right() + 10.0, top_y, 100.0, 32.0), "Favorites", Some(icons::STAR), self.fav_only, false, Action::ToggleFavFilter);
+        let sort_name = SORTS.get(self.settings.sort as usize).map_or("Newest", |s| s.1);
+        self.btn(c, r(sb.right() + 118.0, top_y, 114.0, 32.0), sort_name, Some(icons::CHEVRON_DOWN), false, false, Action::CycleSort);
+
+        if !self.selected.is_empty() {
+            let sel_paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
+            let sx = area.right() - pad - 270.0;
+            self.btn(c, r(sx, top_y, 82.0, 32.0), "All", None, false, false, Action::SelectAll);
+            self.btn(c, r(sx + 88.0, top_y, 82.0, 32.0), "None", None, false, false, Action::SelectNone);
+            self.btn(c, r(sx + 176.0, top_y, 94.0, 32.0), &format!("Delete ({})", sel_paths.len()), Some(icons::TRASH), false, true, Action::DeleteClips(sel_paths));
+        } else if self.undo.is_some() {
+            self.btn(c, r(area.right() - pad - 110.0, top_y, 110.0, 32.0), "Undo (Ctrl+Z)", Some(icons::ARROW_BACK_UP), false, false, Action::UndoDelete);
+        }
+
+        // Game filter pills
+        let mut games_seen: Vec<String> = Vec::new();
+        for cl in &self.clips {
+            if let Some(ref g) = cl.game {
+                if !games_seen.contains(g) {
+                    games_seen.push(g.clone());
+                }
+            }
+        }
+        let mut gx = area.x + pad;
+        let gy = top_y + 42.0;
+        self.btn(c, r(gx, gy, 54.0, 26.0), "All", None, self.game_filter.is_none(), false, Action::GameFilter(None));
+        gx += 62.0;
+        for g in games_seen.iter().take(8) {
+            let gw = (c.measure(g, 12.0, false) + 22.0).clamp(58.0, 170.0);
+            if gx + gw > area.right() - pad { break; }
+            let act = self.game_filter.as_deref() == Some(g.as_str());
+            self.btn(c, r(gx, gy, gw, 26.0), g, None, act, false, Action::GameFilter(Some(g.clone())));
+            gx += gw + 8.0;
+        }
+
+        // Clip grid
+        let grid_top = gy + 38.0;
+        let grid = r(area.x + pad, grid_top, area.w - 2.0 * pad, area.bottom() - grid_top - pad);
+        let vis = self.visible_clips();
+        if vis.is_empty() {
+            c.text("No clips yet — press your hotkey to save an instant replay", grid, 14.0, false, Al::C, SUB);
+            return;
+        }
+
+        c.set_clip(Some(grid));
+        let cols = ((grid.w / 280.0).floor() as usize).max(2);
+        let gap = 14.0;
+        let cw = (grid.w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let th = cw * 9.0 / 16.0;
+        let ch = th + 54.0;
+        let rows = (vis.len() + cols - 1) / cols;
+        let max_scroll = (rows as f32 * (ch + gap) - grid.h).max(0.0);
+        self.lib_scroll = self.lib_scroll.clamp(0.0, max_scroll);
+
+        for (idx, clip) in vis.iter().enumerate() {
+            let col = idx % cols;
+            let row = idx / cols;
+            let cx = grid.x + col as f32 * (cw + gap);
+            let cy = grid.y + row as f32 * (ch + gap) - self.lib_scroll;
+            if cy + ch < grid.y - 40.0 || cy > grid.bottom() + 40.0 {
+                continue;
+            }
+            self.request_thumb(&clip.path);
+
+            let card = r(cx, cy, cw, ch);
+            let is_sel = self.selected.contains(&clip.path);
+            let hov = self.hit(card, Action::OpenClip(clip.path.clone()));
+            let h = self.mo.on(("card", idx), hov, 25.0);
+            c.fill(card, 10.0, mix(C(0x161616, 1.0), C(0x1d1d1d, 1.0), h));
+            c.ring(card.grow(-0.5), 9.5, if is_sel { WHITE } else { wa(0.08 + 0.14 * h) }, if is_sel { 1.5 } else { 1.0 });
+
+            let tr = r(cx + 4.0, cy + 4.0, cw - 8.0, th - 4.0);
+            if let Some(img) = self.thumbs.get(&clip.path) {
+                c.image(img, tr, 7.0);
+            } else {
+                c.fill(tr, 7.0, WELL);
+                c.icon(icons::MOVIE, tr, 26.0, DIM);
+            }
+
+            // Duration pill in bottom-right of thumbnail
+            if let Some(len) = clip.len {
+                let dtxt = clock(len);
+                let dw = c.measure(&dtxt, 11.0, true) + 12.0;
+                let dr = r(tr.right() - dw - 6.0, tr.bottom() - 22.0, dw, 18.0);
+                c.fill(dr, 5.0, C(0x000000, 0.72));
+                c.text(&dtxt, dr, 11.0, true, Al::C, WHITE);
+            }
+
+            // Quick hover buttons on card (Favorite, Edit, Discord, Trash)
+            let is_fav = self.favorites.contains(&clip.path);
+            if hov || is_fav {
+                let fb = r(tr.right() - 28.0, tr.y + 6.0, 22.0, 22.0);
+                let _ = self.hit(fb, Action::ToggleFav(clip.path.clone()));
+                c.fill(fb, 6.0, C(0x000000, 0.65));
+                if is_fav {
+                    c.icon_filled(icons::STAR, fb, 13.0, WHITE);
+                } else {
+                    c.icon(icons::STAR, fb, 13.0, SUB);
+                }
+            }
+            if hov {
+                let eb = r(tr.x + 6.0, tr.y + 6.0, 24.0, 22.0);
+                let _ = self.hit(eb, Action::EditClip(clip.path.clone()));
+                c.fill(eb, 6.0, C(0x000000, 0.65));
+                c.icon(icons::SCISSORS, eb, 13.0, WHITE);
+
+                let db = r(tr.x + 34.0, tr.y + 6.0, 24.0, 22.0);
+                let _ = self.hit(db, Action::ShareDiscord(clip.path.clone()));
+                c.fill(db, 6.0, C(0x000000, 0.65));
+                c.icon(icons::BRAND_DISCORD, db, 13.0, WHITE);
+
+                let tb = r(tr.x + 62.0, tr.y + 6.0, 24.0, 22.0);
+                let _ = self.hit(tb, Action::DeleteClips(vec![clip.path.clone()]));
+                c.fill(tb, 6.0, C(0x000000, 0.65));
+                c.icon(icons::TRASH, tb, 13.0, RED);
+
+                let rb = r(tr.x + 90.0, tr.y + 6.0, 24.0, 22.0);
+                let _ = self.hit(rb, Action::RenameClip(clip.path.clone()));
+                c.fill(rb, 6.0, C(0x000000, 0.65));
+                c.icon(icons::PENCIL, rb, 13.0, SUB);
+            }
+
+            let title = if let Some((ref rp, ref rtxt)) = self.renaming {
+                if rp == &clip.path { format!("{rtxt}|") } else { clip.name() }
+            } else {
+                clip.name()
+            };
+            c.text(&title, r(cx + 10.0, cy + th + 6.0, cw - 20.0, 20.0), 13.0, true, Al::L, TEXT);
+            let sub = format!("{} · {}", clip.game.as_deref().unwrap_or(games::DESKTOP), size_name(clip.bytes));
+            c.text(&sub, r(cx + 10.0, cy + th + 26.0, cw - 20.0, 18.0), 11.5, false, Al::L, SUB);
+        }
+        c.set_clip(None);
+    }
+
+    fn draw_viewer(&mut self, c: &mut Canvas, area: R) {
+        let Some(pl) = self.player.as_ref() else {
+            self.page = Page::Library;
+            return;
+        };
+        let (path, dur, pos, playing, muted, vol, frame) = (
+            pl.path.clone(), pl.duration, pl.pos, pl.playing, pl.muted, pl.volume, pl.frame.clone(),
+        );
+        let pad = if self.fullscreen { 0.0 } else { 16.0 };
+        let vid_h = area.h - if self.fullscreen { 64.0 } else { 104.0 };
+        let vid = r(area.x + pad, area.y + pad, area.w - 2.0 * pad, vid_h.max(120.0));
+
+        c.fill(vid, if self.fullscreen { 0.0 } else { 10.0 }, C(0x050505, 1.0));
+        if let Some(ref img) = frame {
+            // Fit aspect ratio cleanly inside `vid`
+            let ar = img.w as f32 / img.h.max(1) as f32;
+            let (mut dw, mut dh) = (vid.w, vid.w / ar);
+            if dh > vid.h { dh = vid.h; dw = dh * ar; }
+            let dst = r(vid.x + (vid.w - dw) * 0.5, vid.y + (vid.h - dh) * 0.5, dw, dh);
+            c.image(img, dst, if self.fullscreen { 0.0 } else { 8.0 });
+        }
+        let _ = self.hit(vid, Action::PlayPause);
+
+        // Seek bar
+        let bar_y = vid.bottom() + 12.0;
+        let bar = r(area.x + 20.0, bar_y, area.w - 40.0, 14.0);
+        self.drag_bar = bar;
+        let _ = self.hit(bar, Action::SeekBar);
+        c.fill(r(bar.x, bar.y + 5.0, bar.w, 4.0), 2.0, C(0x2a2a2a, 1.0));
+        let frac = (pos / dur.max(0.01)) as f32;
+        c.fill(r(bar.x, bar.y + 5.0, bar.w * frac.clamp(0.0, 1.0), 4.0), 2.0, WHITE);
+        c.circle(bar.x + bar.w * frac.clamp(0.0, 1.0), bar.y + 7.0, 6.0, WHITE);
+
+        // Controls row
+        let cy = bar_y + 22.0;
+        let mut x = area.x + 20.0;
+        self.btn(c, r(x, cy, 36.0, 34.0), "", Some(icons::ARROW_LEFT), false, false, Action::Page(Page::Library));
+        x += 44.0;
+        self.btn(c, r(x, cy, 38.0, 34.0), "", Some(if playing { icons::PLAYER_PAUSE_FILLED } else { icons::PLAYER_PLAY_FILLED }), false, true, Action::PlayPause);
+        x += 46.0;
+        self.btn(c, r(x, cy, 34.0, 34.0), "", Some(icons::PLAYER_SKIP_BACK_FILLED), false, false, Action::PrevClip);
+        x += 40.0;
+        self.btn(c, r(x, cy, 34.0, 34.0), "", Some(icons::PLAYER_SKIP_FORWARD_FILLED), false, false, Action::NextClip);
+        x += 44.0;
+        self.btn(c, r(x, cy, 34.0, 34.0), "", Some(if muted || vol < 0.01 { icons::VOLUME_OFF } else { icons::VOLUME }), muted, false, Action::ToggleMute);
+        x += 42.0;
+        c.text(&format!("{} / {}", clock(pos), clock(dur)), r(x, cy, 120.0, 34.0), 12.5, false, Al::L, SUB);
+
+        // Right-side actions: Favorite, Copy, Discord, Reveal, Edit (E), Delete, Fullscreen (F)
+        let mut rx = area.right() - 20.0;
+        rx -= 36.0;
+        self.btn(c, r(rx, cy, 36.0, 34.0), "", Some(if self.fullscreen { icons::MINIMIZE } else { icons::MAXIMIZE }), self.fullscreen, false, Action::ToggleFullscreen);
+        rx -= 92.0;
+        self.btn(c, r(rx, cy, 86.0, 34.0), "Edit (E)", Some(icons::SCISSORS), false, true, Action::EditClip(path.clone()));
+        rx -= 136.0;
+        self.btn(c, r(rx, cy, 130.0, 34.0), "Copy for Discord", Some(icons::BRAND_DISCORD), false, false, Action::ShareDiscord(path.clone()));
+        rx -= 42.0;
+        self.btn(c, r(rx, cy, 36.0, 34.0), "", Some(icons::COPY), false, false, Action::CopyClip(path.clone()));
+        rx -= 42.0;
+        self.btn(c, r(rx, cy, 36.0, 34.0), "", Some(icons::FOLDER), false, false, Action::RevealClip(path.clone()));
+        rx -= 42.0;
+        let is_fav = self.favorites.contains(&path);
+        self.btn(c, r(rx, cy, 36.0, 34.0), "", Some(icons::STAR), is_fav, false, Action::ToggleFav(path.clone()));
+        rx -= 42.0;
+        self.btn(c, r(rx, cy, 36.0, 34.0), "", Some(icons::TRASH), false, false, Action::DeleteClips(vec![path]));
+    }
+
+    fn draw_editor(&mut self, c: &mut Canvas, area: R) {
+        let Some(pl) = self.player.as_ref() else {
+            self.page = Page::Library;
+            return;
+        };
+        let (path, dur, pos, playing, gain, parts_present, part_gains, frame) = (
+            pl.path.clone(), pl.duration, pl.pos, pl.playing, pl.gain, pl.parts_present, pl.part_gains, pl.frame.clone(),
+        );
+
+        let side_w = if self.settings.column { 240.0 } else { 0.0 };
+        if self.settings.column {
+            let side = r(area.x + 12.0, area.y + 12.0, side_w - 12.0, area.h - 24.0);
+            c.fill(side, 10.0, WELL);
+            c.text("Clips", r(side.x + 12.0, side.y + 10.0, side.w - 24.0, 22.0), 13.0, true, Al::L, SUB);
+            let mut y = side.y + 38.0;
+            for cl in self.clips.clone().into_iter().take(18) {
+                if y + 32.0 > side.bottom() { break; }
+                let row = r(side.x + 6.0, y, side.w - 12.0, 30.0);
+                let active = cl.path == path;
+                let hov = self.hit(row, Action::EditClip(cl.path.clone()));
+                if active || hov {
+                    c.fill(row, 6.0, if active { C(0x242424, 1.0) } else { C(HOVER, 1.0) });
+                }
+                c.text(&cl.name(), r(row.x + 8.0, row.y, row.w - 16.0, row.h), 12.0, active, Al::L, if active { WHITE } else { SUB });
+                y += 34.0;
+            }
+        }
+
+        let ex = area.x + side_w + 16.0;
+        let ew = area.w - side_w - 32.0;
+        let vid_h = (area.h - 210.0).max(180.0);
+        let vid = r(ex, area.y + 14.0, ew, vid_h);
+
+        c.fill(vid, 10.0, C(0x050505, 1.0));
+        if let Some(ref img) = frame {
+            let ar = img.w as f32 / img.h.max(1) as f32;
+            let (mut dw, mut dh) = (vid.w, vid.w / ar);
+            if dh > vid.h { dh = vid.h; dw = dh * ar; }
+            let dst = r(vid.x + (vid.w - dw) * 0.5, vid.y + (vid.h - dh) * 0.5, dw, dh);
+            c.image(img, dst, 8.0);
+        }
+        let _ = self.hit(vid, Action::PlayPause);
+
+        // Editor toolbar row
+        let ty = vid.bottom() + 12.0;
+        let mut x = ex;
+        self.btn(c, r(x, ty, 34.0, 32.0), "", Some(if self.settings.column { icons::LAYOUT_SIDEBAR_LEFT_COLLAPSE } else { icons::LAYOUT_SIDEBAR_LEFT_EXPAND }), false, false, Action::ToggleSidebar);
+        x += 42.0;
+        self.btn(c, r(x, ty, 36.0, 32.0), "", Some(if playing { icons::PLAYER_PAUSE_FILLED } else { icons::PLAYER_PLAY_FILLED }), false, true, Action::PlayPause);
+        x += 44.0;
+        c.text(
+            &format!("{}  ({} – {}, {:.1}s)", clock(pos), clock(self.trim_a), clock(self.trim_b), (self.trim_b - self.trim_a).max(0.0)),
+            r(x, ty, 240.0, 32.0), 12.5, false, Al::L, SUB,
+        );
+
+        // Right-side editor actions: Audio Mixer, Copy for Discord, Save New, Overwrite (Ctrl+S)
+        let mut rx = ex + ew;
+        rx -= 104.0;
+        self.btn(c, r(rx, ty, 104.0, 32.0), "Save new", Some(icons::SCISSORS), false, true, Action::CutSaveNew);
+        rx -= 102.0;
+        self.btn(c, r(rx, ty, 96.0, 32.0), "Overwrite", None, false, false, Action::CutOverwrite);
+        rx -= 136.0;
+        self.btn(c, r(rx, ty, 130.0, 32.0), "Copy for Discord", Some(icons::BRAND_DISCORD), false, false, Action::ShareDiscord(path.clone()));
+        rx -= 96.0;
+        self.btn(c, r(rx, ty, 90.0, 32.0), "Tracks", Some(icons::ADJUSTMENTS_HORIZONTAL), self.mixer_open, false, Action::ToggleMixer);
+
+        // 12-frame Timeline Strip + Audio Waveform + Master Gain Line + Draggable A/B Handles
+        let tl = r(ex, ty + 44.0, ew, 88.0);
+        self.drag_bar = tl;
+        c.sunk(tl, 8.0);
+
+        let fw = tl.w / STRIP as f32;
+        for (i, thumb) in self.strip.iter().enumerate() {
+            let cell = r(tl.x + i as f32 * fw, tl.y + 2.0, fw, 52.0);
+            if let Some(img) = thumb {
+                c.image(img, cell, 0.0);
+            }
+        }
+
+        // Waveform below thumbnail strip
+        let wf_y = tl.y + 56.0;
+        let wf_h = 28.0;
+        if !self.waveform.is_empty() {
+            let bw = tl.w / self.waveform.len() as f32;
+            for (i, &v) in self.waveform.iter().enumerate() {
+                let bh = (v * gain).clamp(0.05, 1.0) * wf_h;
+                c.fill(r(tl.x + i as f32 * bw, wf_y + (wf_h - bh) * 0.5, (bw - 1.0).max(1.0), bh), 1.0, wa(0.45));
+            }
+        }
+
+        // Master loudness line (draggable vertical line inside waveform)
+        let gain_y = wf_y + wf_h * (1.0 - (gain / 2.0).clamp(0.0, 1.0));
+        c.dashed_line(tl.x, gain_y, tl.right(), gain_y, wa(0.7), 1.5);
+        let _ = self.hit(r(tl.x, wf_y, tl.w, wf_h), Action::DragGain);
+        if (gain - 1.0).abs() > 0.02 {
+            self.btn(c, r(tl.right() - 84.0, tl.y + 4.0, 78.0, 22.0), &format!("{}% ×", (gain * 100.0).round() as u32), None, false, false, Action::ResetGain);
+        }
+
+        // Trim region dimmers + handles
+        let ax = tl.x + (self.trim_a / dur.max(0.01)) as f32 * tl.w;
+        let bx = tl.x + (self.trim_b / dur.max(0.01)) as f32 * tl.w;
+        c.fill(r(tl.x, tl.y, (ax - tl.x).max(0.0), tl.h), 6.0, C(0x000000, 0.62));
+        c.fill(r(bx, tl.y, (tl.right() - bx).max(0.0), tl.h), 6.0, C(0x000000, 0.62));
+        c.ring(r(ax, tl.y, (bx - ax).max(2.0), tl.h), 6.0, WHITE, 2.0);
+
+        let ha = r(ax - 7.0, tl.y, 14.0, tl.h);
+        let hb = r(bx - 7.0, tl.y, 14.0, tl.h);
+        c.fill(r(ax - 4.0, tl.y + 18.0, 8.0, tl.h - 36.0), 4.0, WHITE);
+        c.fill(r(bx - 4.0, tl.y + 18.0, 8.0, tl.h - 36.0), 4.0, WHITE);
+        let _ = self.hit(ha, Action::DragTrimA);
+        let _ = self.hit(hb, Action::DragTrimB);
+
+        // Playhead
+        let px = tl.x + (pos / dur.max(0.01)) as f32 * tl.w;
+        c.line(px, tl.y - 4.0, px, tl.bottom() + 4.0, RED, 2.0);
+        let _ = self.hit(r(tl.x, tl.y, tl.w, 54.0), Action::SeekBar);
+
+        // Snip crop animation overlay
+        if let Some(ref mut sn) = self.snip {
+            sn.t += self.mo.step().max(0.016);
+            if sn.t > 1.1 {
+                self.snip = None;
+            } else {
+                let k = ((sn.t - 0.5) / 0.42).clamp(0.0, 1.0);
+                let a2 = sn.a * (1.0 - k);
+                let b2 = sn.b + (1.0 - sn.b) * k;
+                c.pixels(&sn.px, sn.w, sn.h, r(tl.x + a2 * tl.w, tl.y, (b2 - a2) * tl.w, tl.h));
+                self.mo.busy = true;
+            }
+        }
+
+        // Multi-Track Audio Mixer Popup (Game, Voice, Microphone)
+        if self.mixer_open {
+            let pop = r(ex + ew - 300.0, ty - 182.0, 300.0, 174.0);
+            c.shadow(pop, 12.0, 16.0, 0.65);
+            c.fill(pop, 12.0, C(0x181818, 0.98));
+            c.ring(pop.grow(-0.5), 11.5, wa(0.20), 1.0);
+            c.text("Audio Track Mixer", r(pop.x + 14.0, pop.y + 10.0, pop.w - 28.0, 22.0), 13.0, true, Al::L, TEXT);
+            let names = [("Game", icons::DEVICE_GAMEPAD_2), ("Voice", icons::HEADSET), ("Microphone", icons::MICROPHONE)];
+            for (i, (name, ic)) in names.iter().enumerate() {
+                let ry = pop.y + 40.0 + i as f32 * 40.0;
+                let present = parts_present[i];
+                let g = part_gains[i];
+                let mb = r(pop.x + 14.0, ry, 28.0, 28.0);
+                self.btn(c, mb, "", Some(*ic), g > 0.01 && present, false, Action::PartMute(i));
+                c.text(name, r(pop.x + 48.0, ry, 80.0, 28.0), 12.0, false, Al::L, if present { TEXT } else { DIM });
+                // Quick gain steps (0%, 50%, 100%, 150%)
+                for (si, &val) in [0.0f32, 0.5, 1.0, 1.5].iter().enumerate() {
+                    let sb = r(pop.x + 132.0 + si as f32 * 38.0, ry + 2.0, 34.0, 24.0);
+                    let lbl = format!("{}%", (val * 100.0) as u32);
+                    self.btn(c, sb, &lbl, None, (g - val).abs() < 0.05 && present, false, Action::PartGain(i, val));
+                }
+            }
+        }
+    }
+
+    fn draw_settings(&mut self, c: &mut Canvas, area: R) {
+        c.set_clip(Some(area));
+        let pad = 28.0;
+        let col_w = (area.w - 2.0 * pad).min(780.0);
+        let x0 = area.x + (area.w - col_w) * 0.5;
+        let mut y = area.y + 22.0 - self.set_scroll;
+
+        let heading = |c: &mut Canvas, y: &mut f32, title: &str| {
+            c.text(title, r(x0, *y, col_w, 24.0), 15.0, true, Al::L, TEXT);
+            *y += 30.0;
+        };
+
+        // 1. Hotkeys & Clip Lengths
+        heading(c, &mut y, "Hotkeys & Clip Lengths");
+        let keys = self.settings.keys();
+        for (i, k) in keys.iter().enumerate() {
+            let row = r(x0, y, col_w, 40.0);
+            c.fill(row, 8.0, C(0x161616, 1.0));
+            let listening = self.listening_key == Some(Some(i));
+            let klbl = if listening { "Press key or mouse button...".into() } else { k.name() };
+            self.btn(c, r(x0 + 8.0, y + 6.0, 152.0, 28.0), &klbl, Some(icons::KEYBOARD), listening, false, Action::KeyListen(i));
+
+            // Clickable / editable length pill (supports "45", "1:30", "1.5 min")
+            let editing_this = self.editing_len.as_ref().is_some_and(|(idx, _)| *idx == i);
+            let llbl = if let Some((idx, ref txt)) = self.editing_len {
+                if idx == i { format!("{txt}|") } else { fmt_len(k.seconds) }
+            } else {
+                fmt_len(k.seconds)
+            };
+            self.btn(c, r(x0 + 168.0, y + 6.0, 74.0, 28.0), &llbl, None, editing_this, false, Action::KeyLengthEdit(i));
+
+            // Smooth clip-length slider mapped to upstream stops (5s .. 10 min)
+            let sbar = r(x0 + 254.0, y + 13.0, col_w - 306.0, 14.0);
+            let _ = self.hit(sbar, Action::KeyLengthSlider(i));
+            c.fill(r(sbar.x, sbar.y + 5.0, sbar.w, 4.0), 2.0, C(0x2a2a2a, 1.0));
+            let sf = settings::stop_place(k.seconds);
+            c.fill(r(sbar.x, sbar.y + 5.0, sbar.w * sf, 4.0), 2.0, WHITE);
+            c.circle(sbar.x + sbar.w * sf, sbar.y + 7.0, 6.0, WHITE);
+
+            if keys.len() > 1 {
+                self.btn(c, r(x0 + col_w - 36.0, y + 6.0, 28.0, 28.0), "", Some(icons::X), false, false, Action::KeyRemove(i));
+            }
+            y += 46.0;
+        }
+        if keys.len() < KEYS {
+            self.btn(c, r(x0, y, 140.0, 30.0), "Add another key", Some(icons::PLUS), false, false, Action::KeyAdd);
+            y += 38.0;
+        }
+        if keys.iter().any(|k| k.is_mouse()) && app::mouse_needs_input_group() {
+            c.text("Hint: add user to the `input` group (`sudo usermod -aG input $USER`) for global Mouse 3/4/5 capture on Wayland.", r(x0, y, col_w, 20.0), 11.5, false, Al::L, RED);
+            y += 24.0;
+        }
+
+        // Continuous Record key
+        let rrec = r(x0, y, col_w, 40.0);
+        c.fill(rrec, 8.0, C(0x161616, 1.0));
+        c.text("Continuous recording key", r(x0 + 12.0, y, 220.0, 40.0), 13.0, false, Al::L, TEXT);
+        let rlist = self.listening_key == Some(None);
+        let rlbl = if rlist { "Press key...".into() } else { self.settings.record().map_or("None".into(), |k| k.name()) };
+        self.btn(c, r(x0 + col_w - 190.0, y + 6.0, 146.0, 28.0), &rlbl, Some(icons::PLAYER_RECORD), rlist, false, Action::RecordKeyListen);
+        if self.settings.record().is_some() {
+            self.btn(c, r(x0 + col_w - 36.0, y + 6.0, 28.0, 28.0), "", Some(icons::X), false, false, Action::RecordKeyClear);
+        }
+        y += 56.0;
+
+        // 2. Video Quality & Presets
+        heading(c, &mut y, "Video & Presets");
+        for (i, &(pid, pname, ph, pfps, pq)) in PRESETS.iter().enumerate() {
+            let active = self.settings.height == ph && self.settings.fps == pfps && self.settings.quality == pq;
+            self.btn(c, r(x0 + i as f32 * 116.0, y, 108.0, 32.0), pname, None, active, false, Action::Preset(pid));
+        }
+        y += 42.0;
+
+        // FPS quick buttons (30/60/120) + custom 10..240 slider
+        c.text(&format!("Frame rate: {} fps", self.settings.fps), r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
+        for (i, &(f, lbl)) in RATES.iter().enumerate() {
+            self.btn(c, r(x0 + 170.0 + i as f32 * 64.0, y, 56.0, 28.0), lbl, None, self.settings.fps == f, false, Action::SetFps(f));
+        }
+        let fbar = r(x0 + 370.0, y + 7.0, 200.0, 14.0);
+        let _ = self.hit(fbar, Action::FpsSlider);
+        c.fill(r(fbar.x, fbar.y + 5.0, fbar.w, 4.0), 2.0, C(0x2a2a2a, 1.0));
+        let ff = (self.settings.fps.clamp(10, 240) as f32 - 10.0) / 230.0;
+        c.fill(r(fbar.x, fbar.y + 5.0, fbar.w * ff, 4.0), 2.0, WHITE);
+        c.circle(fbar.x + fbar.w * ff, fbar.y + 7.0, 6.0, WHITE);
+        y += 38.0;
+
+        c.text("Resolution", r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
+        for (i, &(h, lbl)) in HEIGHTS.iter().enumerate() {
+            self.btn(c, r(x0 + 170.0 + i as f32 * 82.0, y, 74.0, 28.0), lbl, None, self.settings.height == h, false, Action::SetHeight(h));
+        }
+        y += 38.0;
+
+        c.text(&format!("Quality: {}", self.settings.quality), r(x0, y, 160.0, 28.0), 13.0, false, Al::L, SUB);
+        let qbar = r(x0 + 170.0, y + 7.0, 260.0, 14.0);
+        let _ = self.hit(qbar, Action::QualitySlider);
+        c.fill(r(qbar.x, qbar.y + 5.0, qbar.w, 4.0), 2.0, C(0x2a2a2a, 1.0));
+        let qf = (self.settings.quality as f32 - 1.0) / 99.0;
+        c.fill(r(qbar.x, qbar.y + 5.0, qbar.w * qf, 4.0), 2.0, WHITE);
+        c.circle(qbar.x + qbar.w * qf, qbar.y + 7.0, 6.0, WHITE);
+        y += 42.0;
+
+        // Screen picker & Replay RAM vs Disk
+        let scr_lbl = if self.settings.screen.is_empty() {
+            "Automatic (active game)".into()
+        } else {
+            self.screens.iter().find(|s| s.id == self.settings.screen).map_or(self.settings.screen.clone(), |s| format!("{} ({}x{} @ {}Hz)", s.name, s.w, s.h, s.hz))
+        };
+        c.text("Screen", r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
+        self.btn(c, r(x0 + 170.0, y, 300.0, 30.0), &scr_lbl, Some(icons::DEVICE_DESKTOP), false, false, Action::CycleScreen);
+        y += 40.0;
+
+        c.text("Replay buffer on disk (low RAM)", r(x0, y, 320.0, 28.0), 13.0, false, Al::L, TEXT);
+        self.toggle(c, r(x0 + col_w - 46.0, y + 2.0, 46.0, 24.0), self.settings.disk, Action::ToggleDisk);
+        y += 46.0;
+
+        // 3. Audio (PipeWire)
+        heading(c, &mut y, "Audio (PipeWire)");
+        c.text("Desktop audio", r(x0, y, 160.0, 30.0), 13.0, false, Al::L, TEXT);
+        let d_lbl = if self.settings.sound_device.is_empty() {
+            "Default PipeWire Sink".into()
+        } else {
+            self.out_devs.iter().find(|d| d.0 == self.settings.sound_device).map_or(self.settings.sound_device.clone(), |d| d.1.clone())
+        };
+        self.btn(c, r(x0 + 170.0, y, 300.0, 30.0), &d_lbl, Some(icons::VOLUME), false, false, Action::CycleSoundDev);
+        self.toggle(c, r(x0 + col_w - 46.0, y + 3.0, 46.0, 24.0), self.settings.desktop_audio, Action::ToggleDesktopAudio);
+        y += 40.0;
+
+        c.text("Microphone", r(x0, y, 160.0, 30.0), 13.0, false, Al::L, TEXT);
+        let m_lbl = if self.settings.mic_device.is_empty() {
+            "Default PipeWire Source".into()
+        } else {
+            self.mic_devs.iter().find(|d| d.0 == self.settings.mic_device).map_or(self.settings.mic_device.clone(), |d| d.1.clone())
+        };
+        self.btn(c, r(x0 + 170.0, y, 300.0, 30.0), &m_lbl, Some(icons::MICROPHONE), false, false, Action::CycleMicDev);
+        self.toggle(c, r(x0 + col_w - 46.0, y + 3.0, 46.0, 24.0), self.settings.mic, Action::ToggleMic);
+        y += 38.0;
+
+        c.text(&format!("Microphone volume: {}%", self.settings.mic_volume), r(x0, y, 180.0, 28.0), 13.0, false, Al::L, SUB);
+        let mbar = r(x0 + 170.0, y + 7.0, 260.0, 14.0);
+        let _ = self.hit(mbar, Action::MicVolSlider);
+        c.fill(r(mbar.x, mbar.y + 5.0, mbar.w, 4.0), 2.0, C(0x2a2a2a, 1.0));
+        let mf = self.settings.mic_volume as f32 / 200.0;
+        c.fill(r(mbar.x, mbar.y + 5.0, mbar.w * mf, 4.0), 2.0, WHITE);
+        c.circle(mbar.x + mbar.w * mf, mbar.y + 7.0, 6.0, WHITE);
+        y += 46.0;
+
+        // 4. Clips, Folder & Storage Limit
+        heading(c, &mut y, "Clips & Storage");
+        c.text("Save folder", r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
+        c.text(&self.settings.folder.display().to_string(), r(x0 + 170.0, y, col_w - 280.0, 30.0), 12.5, false, Al::L, TEXT);
+        self.btn(c, r(x0 + col_w - 96.0, y, 96.0, 30.0), "Browse", Some(icons::FOLDER), false, false, Action::BrowseFolder);
+        y += 38.0;
+
+        let (_, tok_on) = settings::name_parts(&self.settings.name);
+        c.text("Clip name parts", r(x0, y, 160.0, 30.0), 13.0, false, Al::L, SUB);
+        for (i, tok) in settings::TOKENS.iter().enumerate() {
+            self.btn(c, r(x0 + 170.0 + i as f32 * 88.0, y, 80.0, 28.0), tok, None, tok_on[i], false, Action::ToggleNameToken(i));
+        }
+        let d_ex = DATES.get(self.settings.date as usize).copied().unwrap_or(DATES[0]);
+        self.btn(c, r(x0 + 444.0, y, 118.0, 28.0), d_ex, Some(icons::CALENDAR), false, false, Action::CycleDate);
+        y += 38.0;
+
+        c.text("Per-game subfolders", r(x0, y, 300.0, 28.0), 13.0, false, Al::L, TEXT);
+        self.toggle(c, r(x0 + col_w - 46.0, y + 2.0, 46.0, 24.0), self.settings.folders, Action::ToggleFolders);
+        y += 38.0;
+
+        c.text("Storage limit (Trash oldest)", r(x0, y, 190.0, 30.0), 13.0, false, Al::L, SUB);
+        for (i, &(gb, lbl)) in tidy::LIMITS.iter().enumerate() {
+            self.btn(c, r(x0 + 200.0 + i as f32 * 78.0, y, 70.0, 28.0), lbl, None, self.settings.limit_gb == gb, false, Action::SetLimitGb(gb));
+        }
+        y += 46.0;
+
+        // 5. Discord & Notifications
+        heading(c, &mut y, "Discord & Notifications");
+        c.text("Discord upload limit", r(x0, y, 190.0, 30.0), 13.0, false, Al::L, SUB);
+        for (i, &(mb, lbl)) in share::LIMITS.iter().enumerate() {
+            self.btn(c, r(x0 + 200.0 + i as f32 * 82.0, y, 74.0, 28.0), lbl, None, self.settings.discord_mb == mb, false, Action::SetDiscordMb(mb));
+        }
+        y += 38.0;
+
+        c.text("Discord Rich Presence", r(x0, y, 300.0, 28.0), 13.0, false, Al::L, TEXT);
+        self.toggle(c, r(x0 + col_w - 46.0, y + 2.0, 46.0, 24.0), self.settings.discord, Action::ToggleDiscord);
+        y += 34.0;
+
+        c.text("Show corner popup on save", r(x0, y, 300.0, 28.0), 13.0, false, Al::L, TEXT);
+        self.toggle(c, r(x0 + col_w - 46.0, y + 2.0, 46.0, 24.0), self.settings.popup, Action::TogglePopup);
+        y += 34.0;
+
+        c.text("Popup corner", r(x0, y, 160.0, 28.0), 13.0, false, Al::L, SUB);
+        for (i, lbl) in CORNERS.iter().enumerate() {
+            self.btn(c, r(x0 + 170.0 + i as f32 * 108.0, y, 100.0, 28.0), lbl, None, self.settings.corner == i as u32, false, Action::SetCorner(i as u32));
+        }
+        y += 38.0;
+
+        c.text("Play sound cue on save", r(x0, y, 300.0, 28.0), 13.0, false, Al::L, TEXT);
+        self.toggle(c, r(x0 + col_w - 46.0, y + 2.0, 46.0, 24.0), self.settings.sound, Action::ToggleSound);
+        y += 46.0;
+
+        // 6. System, Games & Diagnostics
+        heading(c, &mut y, "System & Games");
+        c.text("Start on login (XDG autostart)", r(x0, y, 300.0, 28.0), 13.0, false, Al::L, TEXT);
+        self.toggle(c, r(x0 + col_w - 46.0, y + 2.0, 46.0, 24.0), self.autostart, Action::ToggleAutostart);
+        y += 34.0;
+
+        c.text("Check for updates & refresh game list", r(x0, y, 300.0, 28.0), 13.0, false, Al::L, TEXT);
+        self.toggle(c, r(x0 + col_w - 46.0, y + 2.0, 46.0, 24.0), self.settings.updates, Action::ToggleUpdates);
+        y += 34.0;
+
+        c.text("Write diagnostic log", r(x0, y, 220.0, 28.0), 13.0, false, Al::L, TEXT);
+        self.btn(c, r(x0 + col_w - 176.0, y, 118.0, 28.0), "Open log folder", Some(icons::FILE_TEXT), false, false, Action::OpenLogFolder);
+        self.toggle(c, r(x0 + col_w - 46.0, y + 2.0, 46.0, 24.0), self.settings.log, Action::ToggleLog);
+        y += 42.0;
+
+        // Custom games
+        c.text("Custom games", r(x0, y, 160.0, 28.0), 13.0, false, Al::L, SUB);
+        self.btn(c, r(x0 + 170.0, y, 160.0, 28.0), "Add a missing game", Some(icons::PLUS), self.add_game_open, false, Action::ToggleAddGameMenu);
+        y += 34.0;
+        if self.add_game_open {
+            for (exe, name) in self.running_apps.clone().into_iter().take(6) {
+                self.btn(c, r(x0 + 170.0, y, 300.0, 26.0), &name, Some(icons::DEVICE_GAMEPAD_2), false, false, Action::AddRunningGame(exe, name.clone()));
+                y += 30.0;
+            }
+        }
+        for (i, (exe, name)) in self.settings.games.clone().into_iter().enumerate() {
+            c.text(&format!("{name} ({exe})"), r(x0 + 170.0, y, 360.0, 26.0), 12.0, false, Al::L, TEXT);
+            self.btn(c, r(x0 + col_w - 34.0, y, 28.0, 24.0), "", Some(icons::X), false, false, Action::RemoveGame(i));
+            y += 30.0;
+        }
+        y += 14.0;
+
+        // Footer: Values subpage + Update check
+        self.btn(c, r(x0, y, 176.0, 34.0), "Technical values", Some(icons::GAUGE), false, false, Action::Page(Page::Values));
+        let ulbl = match &self.update_state {
+            update::State::Asking => "Checking...".into(),
+            update::State::Newest => format!("Up to date (v{})", update::VERSION),
+            update::State::Failed => "Check failed — Retry".into(),
+            update::State::New(v) => format!("Install v{v}"),
+            update::State::Loading(v, _) => format!("Downloading v{v}..."),
+            update::State::Unknown => format!("Check updates (v{})", update::VERSION),
+        };
+        let uact = if matches!(self.update_state, update::State::New(_)) { Action::InstallUpdate } else { Action::CheckUpdate };
+        self.btn(c, r(x0 + 188.0, y, 200.0, 34.0), &ulbl, Some(icons::DOWNLOAD), false, false, uact);
+        y += 60.0;
+
+        let max_scroll = ((y + self.set_scroll) - area.bottom()).max(0.0);
+        self.set_scroll = self.set_scroll.clamp(0.0, max_scroll);
+        c.set_clip(None);
+    }
+
+    fn draw_values(&mut self, c: &mut Canvas, area: R) {
+        let pad = 28.0;
+        let x0 = area.x + pad;
+        let mut y = area.y + 20.0;
+        self.btn(c, r(x0, y, 110.0, 30.0), "Settings", Some(icons::ARROW_LEFT), false, false, Action::Page(Page::Settings));
+        c.text("Technical Values", r(x0 + 124.0, y, 260.0, 30.0), 16.0, true, Al::L, TEXT);
+        y += 46.0;
+
+        let mut map: HashMap<&str, &str> = HashMap::new();
+        for line in self.stats_text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                map.insert(k, v);
+            }
+        }
+        let get = |k: &str| map.get(k).copied().unwrap_or("—");
+        let rows = [
+            ("Encoder backend", get("encoder").to_string()),
+            ("Conversion pipeline", get("conversion").to_string()),
+            ("Active screen", get("screen").to_string()),
+            ("Source mode", get("source").to_string()),
+            ("Output video", get("video").to_string()),
+            ("Bitrate target", format!("{} Mbit/s", get("limit").parse::<f64>().unwrap_or(0.0) / 1e6)),
+            ("Frames / Late", format!("{} / {}", get("frames"), get("late"))),
+            ("New screen images / Encoded", format!("{} / {}", get("images"), get("encoded"))),
+            ("Replay buffer", format!("{} (RAM {}, disk={})", size_name(get("ring").parse().unwrap_or(0)), size_name(get("ram").parse().unwrap_or(0)), get("disk"))),
+            ("Capture lost count", get("lost").to_string()),
+            ("Audio tracks / buffer", format!("{} tracks, {}", get("tracks"), size_name(get("sound").parse().unwrap_or(0)))),
+            ("Audio devices", format!("{} | {}", get("dev0"), get("dev1"))),
+            ("Audio opens / resyncs", format!("{} / {}", get("opens"), get("jumps"))),
+            ("Last save", format!("{} ms, {}", get("saved_ms"), size_name(get("saved_bytes").parse().unwrap_or(0)))),
+        ];
+        for (k, v) in rows {
+            let row = r(x0, y, (area.w - 2.0 * pad).min(760.0), 34.0);
+            c.fill(row, 6.0, C(0x151515, 1.0));
+            c.text(k, r(row.x + 12.0, row.y, 240.0, row.h), 12.5, false, Al::L, SUB);
+            c.text(&v, r(row.x + 260.0, row.y, row.w - 272.0, row.h), 12.5, true, Al::L, TEXT);
+            y += 38.0;
+        }
+    }
+
+    fn apply_drag(&mut self, mx: f32, my: f32) {
+        let Some(ref d) = self.dragging.clone() else { return };
+        let b = self.drag_bar;
+        let frac = ((mx - b.x) / b.w.max(1.0)).clamp(0.0, 1.0) as f64;
+        match d {
+            Action::SeekBar => {
+                if let Some(ref mut pl) = self.player {
+                    let t = frac * pl.duration;
+                    pl.seek(t);
+                }
+            }
+            Action::DragTrimA => {
+                if let Some(ref mut pl) = self.player {
+                    self.trim_a = (frac * pl.duration).clamp(0.0, (self.trim_b - 0.5).max(0.0));
+                    pl.loop_a = self.trim_a;
+                    pl.seek(self.trim_a);
+                }
+            }
+            Action::DragTrimB => {
+                if let Some(ref mut pl) = self.player {
+                    self.trim_b = (frac * pl.duration).clamp((self.trim_a + 0.5).min(pl.duration), pl.duration);
+                    pl.loop_b = self.trim_b;
+                    pl.seek(self.trim_b);
+                }
+            }
+            Action::DragGain => {
+                if let Some(ref mut pl) = self.player {
+                    let g = (1.0 - ((my - (b.y + 56.0)) / 28.0)).clamp(0.0, 1.0) * 2.0;
+                    pl.gain = g;
+                    pl.sync_audio(None);
+                }
+            }
+            Action::QualitySlider => {
+                self.settings.quality = ((frac * 99.0).round() as u32 + 1).clamp(1, 100);
+            }
+            Action::MicVolSlider => {
+                self.settings.mic_volume = ((frac * 200.0).round() as u32).clamp(0, 200);
+            }
+            Action::FpsSlider => {
+                self.settings.fps = (10.0 + frac as f32 * 230.0).round() as u32;
+            }
+            Action::KeyLengthSlider(i) => {
+                let s = settings::stops();
+                let idx = ((frac as f32) * (s.len() - 1) as f32).round() as usize;
+                let sec = s[idx.min(s.len() - 1)];
+                let mut ks = self.settings.keys();
+                if let Some(k) = ks.get_mut(*i) {
+                    k.seconds = sec;
+                    self.settings.set_keys(ks);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_key(&mut self, ev: &KeyEvent, canvas: &Canvas) {
+        if ev.state != ElementState::Pressed {
+            return;
+        }
+
+        // Capturing a hotkey binding in Settings
+        if let Some(target) = self.listening_key {
+            if let Some(vk) = winit_key_to_vk(&ev.logical_key) {
+                let mut m = 0u32;
+                if self.mods.alt_key() { m |= 1; }
+                if self.mods.control_key() { m |= 2; }
+                if self.mods.shift_key() { m |= 4; }
+                if self.mods.super_key() { m |= 8; }
+                match target {
+                    Some(i) => self.settings.set_key(i, vk, m),
+                    None => { self.settings.record_vk = vk; self.settings.record_mods = m; }
+                }
+                self.listening_key = None;
+                self.save_settings();
+            } else if matches!(ev.logical_key, WKey::Named(NamedKey::Escape)) {
+                self.listening_key = None;
+            }
+            return;
+        }
+
+        // Inline clip rename
+        if let Some((path, mut text)) = self.renaming.take() {
+            match &ev.logical_key {
+                WKey::Named(NamedKey::Escape) => {}
+                WKey::Named(NamedKey::Enter) => {
+                    let clean = settings::file_name(&text);
+                    if !clean.is_empty() {
+                        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+                        let dst = path.with_file_name(format!("{clean}.{ext}"));
+                        if dst != path && !dst.exists() && std::fs::rename(&path, &dst).is_ok() {
+                            if self.favorites.remove(&path) {
+                                self.favorites.insert(dst.clone());
+                                self.save_favorites();
+                            }
+                            if self.selected.remove(&path) {
+                                self.selected.insert(dst);
+                            }
+                            self.rescan();
+                            self.notify("Clip renamed", false);
+                        }
+                    }
+                }
+                WKey::Named(NamedKey::Backspace) => {
+                    text.pop();
+                    self.renaming = Some((path, text));
+                }
+                WKey::Character(s) if !self.mods.control_key() => {
+                    text.push_str(s.as_str());
+                    self.renaming = Some((path, text));
+                }
+                _ => {
+                    self.renaming = Some((path, text));
+                }
+            }
+            return;
+        }
+
+        // Inline custom clip-length input ("45", "1:30", "1.5 min")
+        if let Some((idx, mut text)) = self.editing_len.take() {
+            match &ev.logical_key {
+                WKey::Named(NamedKey::Escape) => {}
+                WKey::Named(NamedKey::Enter) => {
+                    if let Some(sec) = settings::parse_length(&text) {
+                        let mut ks = self.settings.keys();
+                        if let Some(k) = ks.get_mut(idx) {
+                            k.seconds = sec;
+                            self.settings.set_keys(ks);
+                        }
+                        self.save_settings();
+                    } else {
+                        self.notify("Invalid length (try 45, 1:30, or 2 min)", true);
+                    }
+                }
+                WKey::Named(NamedKey::Backspace) => {
+                    text.pop();
+                    self.editing_len = Some((idx, text));
+                }
+                WKey::Character(s) if !self.mods.control_key() => {
+                    text.push_str(s.as_str());
+                    self.editing_len = Some((idx, text));
+                }
+                _ => {
+                    self.editing_len = Some((idx, text));
+                }
+            }
+            return;
+        }
+
+        // Inline search typing
+        if self.search_focus {
+            match &ev.logical_key {
+                WKey::Named(NamedKey::Escape) | WKey::Named(NamedKey::Enter) => self.search_focus = false,
+                WKey::Named(NamedKey::Backspace) => { self.search.pop(); }
+                WKey::Character(s) if !self.mods.control_key() => self.search.push_str(s.as_str()),
+                _ => {}
+            }
+            return;
+        }
+
+        // Global UI shortcuts matching upstream 1:1
+        let ctrl = self.mods.control_key();
+        match &ev.logical_key {
+            WKey::Named(NamedKey::Escape) => {
+                if self.confirm_delete.is_some() { self.confirm_delete = None; }
+                else if self.mixer_open { self.mixer_open = false; }
+                else if self.fullscreen { self.execute(Action::ToggleFullscreen, canvas); }
+                else if self.page == Page::Values { self.page = Page::Settings; }
+                else if self.page != Page::Library { self.execute(Action::Page(Page::Library), canvas); }
+            }
+            WKey::Named(NamedKey::Space) if matches!(self.page, Page::Viewer | Page::Editor) => self.execute(Action::PlayPause, canvas),
+            WKey::Named(NamedKey::ArrowLeft) if matches!(self.page, Page::Viewer | Page::Editor) => {
+                self.execute(Action::StepSec(if self.page == Page::Editor { -1.0 } else { -5.0 }), canvas);
+            }
+            WKey::Named(NamedKey::ArrowRight) if matches!(self.page, Page::Viewer | Page::Editor) => {
+                self.execute(Action::StepSec(if self.page == Page::Editor { 1.0 } else { 5.0 }), canvas);
+            }
+            WKey::Named(NamedKey::ArrowUp) => {
+                if self.page == Page::Viewer { self.execute(Action::PrevClip, canvas); }
+                else if self.page == Page::Editor {
+                    if let Some(ref mut pl) = self.player {
+                        pl.gain = (pl.gain + 0.1).min(2.0);
+                        pl.sync_audio(None);
+                    }
+                }
+            }
+            WKey::Named(NamedKey::ArrowDown) => {
+                if self.page == Page::Viewer { self.execute(Action::NextClip, canvas); }
+                else if self.page == Page::Editor {
+                    if let Some(ref mut pl) = self.player {
+                        pl.gain = (pl.gain - 0.1).max(0.0);
+                        pl.sync_audio(None);
+                    }
+                }
+            }
+            WKey::Named(NamedKey::F2) if self.page == Page::Library => {
+                if let Some(p) = self.selected.iter().next().cloned() {
+                    self.execute(Action::RenameClip(p), canvas);
+                }
+            }
+            WKey::Named(NamedKey::Delete) => {
+                if let Some(p) = self.player.as_ref().map(|p| p.path.clone()) {
+                    self.execute(Action::DeleteClips(vec![p]), canvas);
+                } else if !self.selected.is_empty() {
+                    let v: Vec<PathBuf> = self.selected.iter().cloned().collect();
+                    self.execute(Action::DeleteClips(v), canvas);
+                }
+            }
+            WKey::Character(ch) => match (ctrl, ch.as_str().to_lowercase().as_str()) {
+                (true, "1") => self.execute(Action::Page(Page::Library), canvas),
+                (true, "2") if self.player.is_some() => self.execute(Action::Page(Page::Editor), canvas),
+                (true, "3") => self.execute(Action::Page(Page::Settings), canvas),
+                (true, "f") => { self.page = Page::Library; self.search_focus = true; }
+                (true, "z") => self.execute(Action::UndoDelete, canvas),
+                (true, "s") if self.page == Page::Editor => self.execute(Action::CutSaveNew, canvas),
+                (false, "e") if self.page == Page::Viewer => {
+                    if let Some(p) = self.player.as_ref().map(|p| p.path.clone()) {
+                        self.execute(Action::EditClip(p), canvas);
+                    }
+                }
+                (false, "f") if self.page == Page::Viewer => self.execute(Action::ToggleFullscreen, canvas),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+fn fmt_len(s: u32) -> String {
+    if s < 60 { format!("{s} s") }
+    else if s % 60 == 0 { format!("{} min", s / 60) }
+    else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+fn winit_key_to_vk(k: &WKey) -> Option<u32> {
+    match k {
+        WKey::Named(NamedKey::F1) => Some(0x70),
+        WKey::Named(NamedKey::F2) => Some(0x71),
+        WKey::Named(NamedKey::F3) => Some(0x72),
+        WKey::Named(NamedKey::F4) => Some(0x73),
+        WKey::Named(NamedKey::F5) => Some(0x74),
+        WKey::Named(NamedKey::F6) => Some(0x75),
+        WKey::Named(NamedKey::F7) => Some(0x76),
+        WKey::Named(NamedKey::F8) => Some(0x77),
+        WKey::Named(NamedKey::F9) => Some(0x78),
+        WKey::Named(NamedKey::F10) => Some(0x79),
+        WKey::Named(NamedKey::F11) => Some(0x7a),
+        WKey::Named(NamedKey::F12) => Some(0x7b),
+        WKey::Character(s) => {
+            let b = s.as_bytes().first().copied()?.to_ascii_uppercase();
+            if b.is_ascii_alphanumeric() { Some(b as u32) } else { None }
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------- Winit Application Runner
+
+struct UiApp {
+    state: UiState,
+    window: Option<Arc<Window>>,
+    surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    canvas: Canvas,
+}
+
+impl ApplicationHandler for UiApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("OpenClip")
+            .with_inner_size(LogicalSize::new(WIN.0, WIN.1))
+            .with_min_inner_size(LogicalSize::new(MIN.0, MIN.1));
+        let win = Arc::new(event_loop.create_window(attrs).expect("create window"));
+        let ctx = softbuffer::Context::new(win.clone()).expect("softbuffer context");
+        let surf = softbuffer::Surface::new(&ctx, win.clone()).expect("softbuffer surface");
+        let sz = win.inner_size();
+        let sc = win.scale_factor() as f32;
+        self.state.scale = sc;
+        self.state.w = sz.width as f32 / sc;
+        self.state.h = sz.height as f32 / sc;
+        self.canvas.resize(sz.width.max(1), sz.height.max(1), sc);
+        self.window = Some(win);
+        self.surface = Some(surf);
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                // If an export is in progress, hide instead of killing the export mid-write
+                if self.state.exporting.is_some() {
+                    if let Some(ref w) = self.window { w.set_visible(false); }
+                } else {
+                    event_loop.exit();
+                }
+            }
+            WindowEvent::Resized(sz) => {
+                if let Some(ref w) = self.window {
+                    let sc = w.scale_factor() as f32;
+                    self.state.scale = sc;
+                    self.state.w = sz.width as f32 / sc;
+                    self.state.h = sz.height as f32 / sc;
+                    self.state.mo.snap = true;
+                    self.canvas.resize(sz.width.max(1), sz.height.max(1), sc);
+                    w.request_redraw();
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => self.state.mods = m.state(),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.state.mouse = (position.x as f32 / self.state.scale, position.y as f32 / self.state.scale);
+                if self.state.dragging.is_some() {
+                    self.state.apply_drag(self.state.mouse.0, self.state.mouse.1);
+                }
+                if let Some(ref w) = self.window { w.request_redraw(); }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => -y * 44.0,
+                    MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / self.state.scale,
+                };
+                match self.state.page {
+                    Page::Library => self.state.lib_scroll = (self.state.lib_scroll + dy).max(0.0),
+                    Page::Settings => self.state.set_scroll = (self.state.set_scroll + dy).max(0.0),
+                    _ => {}
+                }
+                if let Some(ref w) = self.window { w.request_redraw(); }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                // Capture Mouse 3/4/5 if listening for a hotkey binding!
+                if state == ElementState::Pressed && self.state.listening_key.is_some() {
+                    let vk = match button {
+                        MouseButton::Middle => Some(4),
+                        MouseButton::Back => Some(5),
+                        MouseButton::Forward => Some(6),
+                        _ => None,
+                    };
+                    if let Some(vk) = vk {
+                        let mut m = 0u32;
+                        if self.state.mods.alt_key() { m |= 1; }
+                        if self.state.mods.control_key() { m |= 2; }
+                        if self.state.mods.shift_key() { m |= 4; }
+                        if self.state.mods.super_key() { m |= 8; }
+                        match self.state.listening_key.take().unwrap() {
+                            Some(i) => self.state.settings.set_key(i, vk, m),
+                            None => { self.state.settings.record_vk = vk; self.state.settings.record_mods = m; }
+                        }
+                        self.state.save_settings();
+                        if let Some(ref w) = self.window { w.request_redraw(); }
+                        return;
+                    }
+                }
+                if button == MouseButton::Left {
+                    if state == ElementState::Pressed {
+                        self.state.search_focus = false;
+                        self.state.editing_len = None;
+                        // Check topmost matching hit rect
+                        let (mx, my) = self.state.mouse;
+                        let hit = self.state.hits.iter().rev().find(|h| h.rect.has(mx, my)).map(|h| (h.rect, h.action.clone()));
+                        if let Some((rect, act)) = hit {
+                            if matches!(
+                                act,
+                                Action::SeekBar
+                                    | Action::DragTrimA
+                                    | Action::DragTrimB
+                                    | Action::DragGain
+                                    | Action::QualitySlider
+                                    | Action::MicVolSlider
+                                    | Action::FpsSlider
+                                    | Action::KeyLengthSlider(_)
+                            ) {
+                                if matches!(act, Action::QualitySlider | Action::MicVolSlider | Action::FpsSlider | Action::KeyLengthSlider(_)) {
+                                    self.state.drag_bar = rect;
+                                }
+                                self.state.dragging = Some(act);
+                                self.state.apply_drag(mx, my);
+                            } else {
+                                self.state.execute(act, &self.canvas);
+                            }
+                        }
+                    } else if let Some(d) = self.state.dragging.take() {
+                        if matches!(d, Action::QualitySlider | Action::MicVolSlider | Action::FpsSlider | Action::KeyLengthSlider(_)) {
+                            self.state.save_settings();
+                        }
+                    }
+                    if let Some(ref w) = self.window { w.request_redraw(); }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                self.state.handle_key(&event, &self.canvas);
+                if let Some(ref w) = self.window { w.request_redraw(); }
+            }
+            WindowEvent::RedrawRequested => {
+                self.state.draw(&mut self.canvas);
+                self.state.mo.snap = false;
+                if let Some(fs) = self.state.need_fullscreen.take() {
+                    if let Some(ref w) = self.window {
+                        w.set_fullscreen(fs.then_some(Fullscreen::Borderless(None)));
+                    }
+                }
+                if let (Some(ref mut surf), Some(ref win)) = (&mut self.surface, &self.window) {
+                    let sz = win.inner_size();
+                    if let (Some(nw), Some(nh)) = (NonZeroU32::new(sz.width), NonZeroU32::new(sz.height)) {
+                        let _ = surf.resize(nw, nh);
+                        if let Ok(mut buf) = surf.buffer_mut() {
+                            self.canvas.blit_to_xrgb(&mut buf);
+                            let _ = buf.present();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let mut redraw = self.state.poll_worker();
+        if self.state.last_ipc.elapsed() >= Duration::from_millis(500) {
+            self.state.poll_daemon();
+            redraw = true;
+        }
+        if let Some(ref mut pl) = self.state.player {
+            if pl.tick() {
+                redraw = true;
+            }
+        }
+        if self.state.mo.busy || self.state.dust.is_some() || self.state.snip.is_some() {
+            redraw = true;
+        }
+        if redraw {
+            if let Some(ref w) = self.window { w.request_redraw(); }
+        }
+        let wait_ms = if self.state.mo.busy || self.state.player.as_ref().map_or(false, |p| p.playing) { 16 } else { 100 };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(wait_ms)));
+    }
+}
+
+pub fn run(updated: bool) {
+    let event_loop = EventLoop::new().expect("winit event loop");
+    let still = !animations_enabled();
+    let mut app = UiApp {
+        state: UiState::new(updated, still),
+        window: None,
+        surface: None,
+        canvas: Canvas::new(WIN.0 as u32, WIN.1 as u32, 1.0),
+    };
+    let _ = event_loop.run_app(&mut app);
+}
+
+/// Headless PNG renderer of all UI views (`openclip --shots <output> <clips>`).
+pub fn shots(out_dir: &Path, clips_dir: &Path) {
+    let _ = std::fs::create_dir_all(out_dir);
+    let mut st = UiState::new(false, true);
+    st.settings.folder = clips_dir.to_path_buf();
+    st.daemon_state = 2;
+    st.filled_ms = 30_000;
+    st.stats_text = "screen=DP-1\nsource=3440x1440@240\nvideo=2580x1080@60\nencoder=NVIDIA NVENC H.264\nconversion=PipeWire DMA-BUF -> Vulkan Compute\nlimit=16400000\nms=45000\nframes=2700\nlate=0\nimages=1200\nencoded=1201\nbytes=42000000\nring=28000000\nram=28000000\ndisk=0\nlost=0\nsound=620000\ntracks=3\ndev0=PipeWire Default\ndev1=None\nopens=1\njumps=0\nsaved_ms=48\nsaved_bytes=14000000\n".into();
+    st.rescan();
+
+    // Synchronously generate thumbnails for up to 6 clips
+    for c in st.clips.clone().into_iter().take(6) {
+        if let (Some(img), dur) = media::thumb(&c.path, 360) {
+            st.thumbs.insert(c.path.clone(), img);
+            if let Some(d) = dur {
+                if let Some(x) = st.clips.iter_mut().find(|x| x.path == c.path) {
+                    x.len = Some(d);
+                }
+            }
+        }
+    }
+
+    let mut canvas = Canvas::new(WIN.0 as u32, WIN.1 as u32, 1.0);
+    // 1. Library
+    st.page = Page::Library;
+    st.draw(&mut canvas);
+    let _ = canvas.save_png(&out_dir.join("library.png"));
+
+    // 2. Viewer & 3. Editor (if at least 1 clip exists)
+    if let Some(first) = st.clips.first().map(|c| c.path.clone()) {
+        st.open_clip(first.clone(), false);
+        if let Some(ref mut pl) = st.player { pl.set_playing(false); }
+        st.page = Page::Viewer;
+        st.draw(&mut canvas);
+        let _ = canvas.save_png(&out_dir.join("viewer.png"));
+
+        st.page = Page::Editor;
+        let dur = st.player.as_ref().map_or(5.0, |p| p.duration);
+        st.trim_a = dur * 0.15;
+        st.trim_b = dur * 0.85;
+        st.waveform = media::waveform(&first, 120);
+        st.strip = (0..STRIP).map(|i| media::thumb_at(&first, 180, (i as f64 + 0.5) * dur / STRIP as f64).0).collect();
+        st.mixer_open = true;
+        st.draw(&mut canvas);
+        let _ = canvas.save_png(&out_dir.join("editor.png"));
+        st.mixer_open = false;
+        st.player = None;
+    }
+
+    // 4. Settings
+    st.page = Page::Settings;
+    st.draw(&mut canvas);
+    let _ = canvas.save_png(&out_dir.join("settings.png"));
+
+    // 5. Values
+    st.page = Page::Values;
+    st.draw(&mut canvas);
+    let _ = canvas.save_png(&out_dir.join("values.png"));
+
+    // 6. Toast overlay
+    let tw = (toast::W + 2.0 * toast::PAD) as u32;
+    let th = (toast::H + 2.0 * toast::PAD) as u32;
+    let mut tcanvas = Canvas::new(tw, th, 1.0);
+    tcanvas.clear(C(0, 0.0));
+    let sample_img = st.thumbs.values().next().cloned();
+    let t = toast::Toast {
+        kind: toast::Kind::Saved,
+        img: sample_img,
+        len: Some(30.0),
+        hotkey: st.settings.hotkey_name(),
+        keys: st.settings.keys_text(),
+        record: st.settings.record().map(|k| k.name()),
+    };
+    t.draw(&mut tcanvas);
+    let _ = tcanvas.save_png(&out_dir.join("toast.png"));
+    println!("rendered UI shots to {}", out_dir.display());
+}
