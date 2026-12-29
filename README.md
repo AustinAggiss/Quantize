@@ -43,6 +43,7 @@ chmod +x Quantize-0.4.0-x86_64.AppImage
 ./Quantize-0.4.0-x86_64.AppImage --ui    # Open Library, Editor, Stats, and Settings
 ```
 
+- First launch automatically registers the application launcher entry (`~/.local/share/applications/quantize.desktop`) and icons (`~/.local/share/icons/hicolor/`) so Quantize appears in KDE Plasma / desktop app menus and taskbars with its icon (skipped in portable mode).
 - Clips save to `~/Videos/Quantize` by default.
 - Settings are stored in `~/.config/quantize/quantize.ini` (or next to the binary if you put a `quantize.ini` beside it or set `QUANTIZE_PORTABLE=1`).
 - You can turn on autostart with your desktop session from **Settings** or the tray menu.

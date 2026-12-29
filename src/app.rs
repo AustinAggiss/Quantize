@@ -88,6 +88,7 @@ extern "C" {
         img_w: c_int,
         img_h: c_int,
     ) -> c_int;
+    pub fn oc_kde_notify_icon_changed();
 }
 
 pub fn exe() -> std::io::Result<PathBuf> {
@@ -145,15 +146,144 @@ pub fn ipc_stats() -> String {
     ipc_send("STATS").unwrap_or_default()
 }
 
-// ---------------------------------------------------------------- XDG Autostart
+// ---------------------------------------------------------------- XDG Autostart & Desktop Integration
 
-fn autostart_path() -> PathBuf {
-    let cfg = std::env::var_os("XDG_CONFIG_HOME")
+static ICON_SVG: &[u8] = include_bytes!("../assets/icon.svg");
+static ICON_32: &[u8] = include_bytes!("../assets/logo-32.png");
+static ICON_64: &[u8] = include_bytes!("../assets/logo-64.png");
+static ICON_256: &[u8] = include_bytes!("../assets/logo-256.png");
+static ICON_512: &[u8] = include_bytes!("../assets/logo.png");
+
+fn xdg_dir(env_key: &str, fallback_rel: &str) -> PathBuf {
+    std::env::var_os(env_key)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    cfg.join("autostart").join("quantize.desktop")
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(fallback_rel)))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn autostart_path() -> PathBuf {
+    xdg_dir("XDG_CONFIG_HOME", ".config").join("autostart").join("quantize.desktop")
+}
+
+fn desktop_exec_quote(exe: &std::path::Path) -> String {
+    let raw = exe.to_string_lossy();
+    let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+fn autostart_desktop_content(exe: &std::path::Path) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Quantize\nComment=Instant replay clipper\nExec={}\nIcon=quantize\nTerminal=false\nCategories=AudioVideo;Recorder;\nX-GNOME-Autostart-enabled=true\nX-KDE-autostart-phase=2\n",
+        desktop_exec_quote(exe)
+    )
+}
+
+fn app_desktop_content(exe: &std::path::Path) -> String {
+    let q = desktop_exec_quote(exe);
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Quantize\nGenericName=Game Clipping & Clip Editor\nComment=Lightweight native replay buffer, continuous recorder, and lossless clip editor\nExec={q} --ui\nIcon=quantize\nTerminal=false\nCategories=AudioVideo;Video;Recorder;AudioVideoEditing;\nKeywords=clip;clips;replay;shadowplay;record;screen;edit;editor;trim;post;discord;nvenc;vaapi;pipewire;quantize;\nStartupWMClass=quantize\nActions=SaveClip;StartDaemon;\n\n[Desktop Action SaveClip]\nName=Save Replay Clip\nExec={q} --save\n\n[Desktop Action StartDaemon]\nName=Start Background Recorder\nExec={q}\n"
+    )
+}
+
+fn write_bytes_if_changed(path: &std::path::Path, bytes: &[u8]) -> bool {
+    if let Ok(existing) = std::fs::read(path) {
+        if existing == bytes {
+            return false;
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        true
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(path, bytes).is_ok()
+    }
+}
+
+fn install_desktop_files(
+    data_home: &std::path::Path,
+    config_home: &std::path::Path,
+    exe: &std::path::Path,
+) -> bool {
+    let mut changed = false;
+    let icons = data_home.join("icons").join("hicolor");
+    for (rel, bytes) in [
+        ("32x32/apps/quantize.png", ICON_32),
+        ("64x64/apps/quantize.png", ICON_64),
+        ("256x256/apps/quantize.png", ICON_256),
+        ("512x512/apps/quantize.png", ICON_512),
+        ("scalable/apps/quantize.svg", ICON_SVG),
+    ] {
+        if write_bytes_if_changed(&icons.join(rel), bytes) {
+            changed = true;
+        }
+    }
+
+    let desktop_path = data_home.join("applications").join("quantize.desktop");
+    let desktop_body = app_desktop_content(exe);
+    if write_bytes_if_changed(&desktop_path, desktop_body.as_bytes()) {
+        changed = true;
+    }
+
+    // Keep an existing autostart entry pointing to the current AppImage/binary path
+    let autostart = config_home.join("autostart").join("quantize.desktop");
+    if autostart.exists() {
+        let body = autostart_desktop_content(exe);
+        if write_bytes_if_changed(&autostart, body.as_bytes()) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Automatically install/update XDG icons & `.desktop` launcher for AppImage / standalone installs
+/// so KDE Plasma (Wayland/X11) and other Linux desktops immediately show the Quantize icon.
+pub fn ensure_desktop_integration() {
+    let Ok(exe) = launch_exe() else { return };
+    if std::env::var_os("QUANTIZE_PORTABLE").is_some() {
+        return;
+    }
+    if let Some(dir) = exe.parent() {
+        if dir.join("quantize.ini").exists() {
+            return;
+        }
+    }
+    // Skip temporary/test binaries and system-packaged /usr/bin installs
+    if exe.starts_with("/tmp") || exe.starts_with("/var/tmp") {
+        return;
+    }
+    if exe == std::path::Path::new("/usr/bin/quantize")
+        && std::path::Path::new("/usr/share/applications/quantize.desktop").exists()
+    {
+        return;
+    }
+
+    let data_home = xdg_dir("XDG_DATA_HOME", ".local/share");
+    let config_home = xdg_dir("XDG_CONFIG_HOME", ".config");
+    let cache_home = xdg_dir("XDG_CACHE_HOME", ".cache");
+    if install_desktop_files(&data_home, &config_home, &exe) {
+        std::thread::spawn(move || {
+            let _ = std::fs::remove_file(cache_home.join("icon-cache.kcache"));
+            let hicolor = data_home.join("icons").join("hicolor");
+            let apps = data_home.join("applications");
+            let _ = Command::new("gtk-update-icon-cache")
+                .args(["-f", "-t"])
+                .arg(&hicolor)
+                .output();
+            let _ = Command::new("update-desktop-database").arg(&apps).output();
+            let ran6 = Command::new("kbuildsycoca6").arg("--noincremental").output().is_ok();
+            if !ran6 {
+                let _ = Command::new("kbuildsycoca5").arg("--noincremental").output();
+            }
+            unsafe {
+                oc_kde_notify_icon_changed();
+            }
+        });
+    }
 }
 
 pub fn autostart_is_on() -> bool {
@@ -164,10 +294,7 @@ pub fn set_autostart(on: bool) {
     let p = autostart_path();
     if on {
         let exe = launch_exe().unwrap_or_else(|_| PathBuf::from("quantize"));
-        let content = format!(
-            "[Desktop Entry]\nType=Application\nName=Quantize\nComment=Instant replay clipper\nExec=\"{}\"\nIcon=quantize\nTerminal=false\nCategories=AudioVideo;Recorder;\nX-GNOME-Autostart-enabled=true\n",
-            exe.display()
-        );
+        let content = autostart_desktop_content(&exe);
         let _ = crate::settings::write_whole(&p, &content);
     } else {
         let _ = std::fs::remove_file(&p);
@@ -653,6 +780,8 @@ pub fn run(again: bool, paused: bool) {
         return;
     }
 
+    ensure_desktop_integration();
+
     let settings = Settings::load();
     crate::log::begin(if again { "Daemon restarted" } else { "Daemon started" }, &settings);
 
@@ -894,4 +1023,52 @@ pub fn run(again: bool, paused: bool) {
         drop(Box::from_raw(tx_ptr as *mut Sender<DaemonEvent>));
     }
     drop(lock_f);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_integration_installs_and_updates_icons() {
+        let root = std::env::temp_dir().join(format!("quantize-desktop-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("share");
+        let cfg = root.join("config");
+        let exe = PathBuf::from("/home/tester/Applications/Quantize-x86_64.AppImage");
+
+        // Fresh install writes all icons and .desktop entry
+        assert!(install_desktop_files(&data, &cfg, &exe));
+        for rel in [
+            "icons/hicolor/32x32/apps/quantize.png",
+            "icons/hicolor/64x64/apps/quantize.png",
+            "icons/hicolor/256x256/apps/quantize.png",
+            "icons/hicolor/512x512/apps/quantize.png",
+            "icons/hicolor/scalable/apps/quantize.svg",
+            "applications/quantize.desktop",
+        ] {
+            assert!(data.join(rel).exists(), "missing {rel}");
+        }
+        let desktop = std::fs::read_to_string(data.join("applications/quantize.desktop")).unwrap();
+        assert!(desktop.contains("Icon=quantize"));
+        assert!(desktop.contains("StartupWMClass=quantize"));
+        assert!(desktop.contains("Exec=\"/home/tester/Applications/Quantize-x86_64.AppImage\" --ui"));
+        assert!(!cfg.join("autostart/quantize.desktop").exists());
+
+        // Second run is a no-op
+        assert!(!install_desktop_files(&data, &cfg, &exe));
+
+        // Stale icon or stale autostart path gets refreshed automatically
+        std::fs::write(data.join("icons/hicolor/256x256/apps/quantize.png"), b"old-icon").unwrap();
+        let autostart = cfg.join("autostart/quantize.desktop");
+        std::fs::create_dir_all(autostart.parent().unwrap()).unwrap();
+        std::fs::write(&autostart, "[Desktop Entry]\nExec=/old/Quantize-0.3.0.AppImage\n").unwrap();
+        assert!(install_desktop_files(&data, &cfg, &exe));
+        assert_eq!(std::fs::read(data.join("icons/hicolor/256x256/apps/quantize.png")).unwrap(), ICON_256);
+        let auto_txt = std::fs::read_to_string(&autostart).unwrap();
+        assert!(auto_txt.contains("Exec=\"/home/tester/Applications/Quantize-x86_64.AppImage\""));
+        assert!(auto_txt.contains("X-KDE-autostart-phase=2"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -619,3 +619,14 @@ int oc_kde_notify_ex(
 int oc_kde_notify(const char *summary, const char *body, int urgent) {
     return oc_kde_notify_ex(summary, body, urgent, NULL, 0, 0);
 }
+
+/* Notify KDE Plasma / KIconLoader that hicolor icons changed so launchers & panels refresh live. */
+void oc_kde_notify_icon_changed(void) {
+    sd_bus *bus = NULL;
+    if (sd_bus_open_user(&bus) < 0) return;
+    for (int grp = 0; grp <= 5; grp++) {
+        sd_bus_emit_signal(bus, "/KIconLoader", "org.kde.KIconLoader", "iconChanged", "i", (int32_t)grp);
+    }
+    sd_bus_flush(bus);
+    sd_bus_unref(bus);
+}

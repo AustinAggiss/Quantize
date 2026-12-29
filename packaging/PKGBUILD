@@ -57,7 +57,16 @@ package() {
   if [ -f "assets/icon.svg" ]; then
     install -Dm644 "assets/icon.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/quantize.svg"
   fi
+  if [ -f "assets/logo-32.png" ]; then
+    install -Dm644 "assets/logo-32.png" "${pkgdir}/usr/share/icons/hicolor/32x32/apps/quantize.png"
+  fi
+  if [ -f "assets/logo-64.png" ]; then
+    install -Dm644 "assets/logo-64.png" "${pkgdir}/usr/share/icons/hicolor/64x64/apps/quantize.png"
+  fi
+  if [ -f "assets/logo-256.png" ]; then
+    install -Dm644 "assets/logo-256.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/quantize.png"
+  fi
   if [ -f "assets/logo.png" ]; then
-    install -Dm644 "assets/logo.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/quantize.png"
+    install -Dm644 "assets/logo.png" "${pkgdir}/usr/share/icons/hicolor/512x512/apps/quantize.png"
   fi
 }

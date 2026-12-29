@@ -34,6 +34,8 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
+use winit::platform::wayland::WindowAttributesExtWayland;
+use winit::platform::x11::WindowAttributesExtX11;
 use winit::window::{CursorIcon, Fullscreen, Icon, Window, WindowId};
 
 static LOGO_PNG: &[u8] = include_bytes!("../assets/logo-64.png");
@@ -2987,6 +2989,8 @@ impl ApplicationHandler for UiApp {
             .with_title("Quantize")
             .with_inner_size(LogicalSize::new(init_w.max(MIN.0), init_h.max(MIN.1)))
             .with_min_inner_size(LogicalSize::new(880.0, 560.0));
+        attrs = WindowAttributesExtWayland::with_name(attrs, "quantize", "quantize");
+        attrs = WindowAttributesExtX11::with_name(attrs, "quantize", "quantize");
         if let Some(ref logo) = self.state.logo {
             if let Ok(ic) = Icon::from_rgba(logo.px.to_vec(), logo.w, logo.h) {
                 attrs = attrs.with_window_icon(Some(ic));
@@ -3292,6 +3296,7 @@ impl ApplicationHandler for UiApp {
 }
 
 pub fn run(updated: bool) {
+    app::ensure_desktop_integration();
     let event_loop = EventLoop::new().expect("winit event loop");
     let still = !animations_enabled();
     let mut app = UiApp {

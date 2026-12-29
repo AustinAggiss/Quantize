@@ -26,7 +26,10 @@ mkdir -p \
   "$APPDIR/usr/lib" \
   "$APPDIR/usr/share/applications" \
   "$APPDIR/usr/share/icons/hicolor/scalable/apps" \
+  "$APPDIR/usr/share/icons/hicolor/32x32/apps" \
+  "$APPDIR/usr/share/icons/hicolor/64x64/apps" \
   "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
+  "$APPDIR/usr/share/icons/hicolor/512x512/apps" \
   "$OUT_DIR"
 
 install -Dm755 "$ROOT/target/release/quantize" "$APPDIR/usr/bin/quantize"
@@ -49,9 +52,18 @@ ln -sf usr/share/applications/quantize.desktop "$APPDIR/quantize.desktop"
 if [ -f "$ROOT/assets/icon.svg" ]; then
   install -Dm644 "$ROOT/assets/icon.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/quantize.svg"
 fi
+if [ -f "$ROOT/assets/logo-32.png" ]; then
+  install -Dm644 "$ROOT/assets/logo-32.png" "$APPDIR/usr/share/icons/hicolor/32x32/apps/quantize.png"
+fi
+if [ -f "$ROOT/assets/logo-64.png" ]; then
+  install -Dm644 "$ROOT/assets/logo-64.png" "$APPDIR/usr/share/icons/hicolor/64x64/apps/quantize.png"
+fi
+if [ -f "$ROOT/assets/logo-256.png" ]; then
+  install -Dm644 "$ROOT/assets/logo-256.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/quantize.png"
+fi
 if [ -f "$ROOT/assets/logo.png" ]; then
-  install -Dm644 "$ROOT/assets/logo.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/quantize.png"
-  cp "$ROOT/assets/logo.png" "$APPDIR/quantize.png"
+  install -Dm644 "$ROOT/assets/logo.png" "$APPDIR/usr/share/icons/hicolor/512x512/apps/quantize.png"
+  cp "$ROOT/assets/logo-256.png" "$APPDIR/quantize.png" 2>/dev/null || cp "$ROOT/assets/logo.png" "$APPDIR/quantize.png"
   ln -sf quantize.png "$APPDIR/.DirIcon"
 fi
 

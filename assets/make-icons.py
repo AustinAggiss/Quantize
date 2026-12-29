@@ -3,6 +3,7 @@ Run: python3 assets/make-icons.py
 Produces:
   - assets/logo-source.png (1024x1024)
   - assets/logo.png (512x512)
+  - assets/logo-256.png (256x256)
   - assets/logo-64.png (64x64)
   - assets/logo-32.png (32x32)
   - assets/app.ico, tray-on.ico, tray-off.ico, tray-paused.ico, tray-saved.ico
@@ -88,7 +89,7 @@ def write_tray_header(img32: Image.Image) -> None:
 
 
 def main() -> None:
-    for size, name in [(1024, "logo-source.png"), (512, "logo.png"), (64, "logo-64.png"), (32, "logo-32.png")]:
+    for size, name in [(1024, "logo-source.png"), (512, "logo.png"), (256, "logo-256.png"), (64, "logo-64.png"), (32, "logo-32.png")]:
         img = render_svg(size)
         img.save(here / name, "PNG", optimize=True)
         print(f"wrote {name} ({size}x{size})")
