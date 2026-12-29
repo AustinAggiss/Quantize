@@ -1,0 +1,504 @@
+//! Settings: a list of sections on the left, one section at a time on the right.
+//! A section only says which rows it has. `draw_rows` puts them on a card, with the name on the left
+//! and the control on the right, so all sections line up.
+
+use super::widgets::{screen_name, Field, Menu, CTL};
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Debug, Hash)]
+pub(super) enum Section {
+    General,
+    Hotkeys,
+    Video,
+    Audio,
+    Storage,
+    Discord,
+    Notifications,
+    Games,
+}
+
+pub(super) const SECTIONS: [(Section, &str, &str); 8] = [
+    (Section::General, icons::ADJUSTMENTS_HORIZONTAL, "General"),
+    (Section::Hotkeys, icons::KEYBOARD, "Hotkeys"),
+    (Section::Video, icons::DEVICE_DESKTOP, "Video"),
+    (Section::Audio, icons::VOLUME, "Audio"),
+    (Section::Storage, icons::DATABASE, "Clips & storage"),
+    (Section::Discord, icons::BRAND_DISCORD, "Discord"),
+    (Section::Notifications, icons::BELL, "Notifications"),
+    (Section::Games, icons::DEVICE_GAMEPAD_2, "Games"),
+];
+
+type Choice = (String, bool, Action);
+
+/// The control of a row.
+enum Ctl {
+    Toggle(bool, Action),
+    /// Choices, and a field for any other value. The field shows the text, or "Custom" while a choice is on.
+    Choices(Vec<Choice>, Option<(Field, Option<String>, &'static str)>),
+    Slider(f32, Action, Field, String, &'static str),
+    Select(Menu, &'static str, String, &'static str),
+    /// Label, icon, action, highlighted.
+    Buttons(Vec<(String, Option<&'static str>, Action, bool)>),
+    Input(Field, String, &'static str),
+    Value(String, C),
+    /// A key: what it is now, whether it listens, its length, and whether it can go.
+    Key { name: String, listen: bool, act: Action, length: Option<(usize, u32)>, remove: Option<Action> },
+}
+
+struct Row {
+    name: String,
+    /// One line below the name. Can be empty.
+    info: String,
+    ctl: Ctl,
+}
+
+fn row(name: impl Into<String>, info: impl Into<String>, ctl: Ctl) -> Row {
+    Row { name: name.into(), info: info.into(), ctl }
+}
+
+/// The presets of a list, and which one is on.
+fn choices(list: &[(u32, &str)], now: u32, act: fn(u32) -> Action) -> Vec<Choice> {
+    list.iter().map(|&(v, l)| (l.to_string(), v == now, act(v))).collect()
+}
+
+/// The text for the field next to the presets: the value, when it is none of them.
+fn other(list: &[(u32, &str)], now: u32, unit: &str) -> Option<String> {
+    (!list.iter().any(|l| l.0 == now)).then(|| format!("{now}{unit}"))
+}
+
+const PAD: f32 = 24.0;
+const ROW: f32 = 58.0;
+const ROW_THIN: f32 = 46.0;
+const INSET: f32 = 16.0;
+const FIELD_W: f32 = 78.0;
+const SLIDER_W: f32 = 200.0;
+const SELECT_W: f32 = 290.0;
+const KEY_W: f32 = 146.0;
+
+impl UiState {
+    pub(super) fn draw_settings(&mut self, c: &mut Canvas, area: R) {
+        // On a narrow window the list of sections shows only its icons.
+        let slim = area.w < 700.0;
+        let (nav_w, gap) = if slim { (40.0, 16.0) } else { (176.0, 28.0) };
+        let col = (area.w - 2.0 * PAD - nav_w - gap).min(740.0);
+        let x0 = area.x + ((area.w - nav_w - gap - col) * 0.5).floor();
+
+        let mut y = area.y + PAD;
+        for (sec, icon, name) in SECTIONS {
+            let b = r(x0, y, nav_w, 36.0);
+            let active = self.section == sec;
+            let hov = if slim { self.hit_side(b, Action::Section(sec), name) } else { self.hit(b, Action::Section(sec)) };
+            let h = self.mo.on(("sec", name), hov, 14.0);
+            let on = self.mo.on(("sec on", name), active, 24.0);
+            c.fill(b, 8.0, wa(0.05 * h.max(on) + 0.07 * on));
+            let col = mix(SUB, WHITE, h.max(on));
+            c.icon(icon, r(if slim { b.x + 11.0 } else { b.x + 12.0 }, b.y, 18.0, b.h), 17.0, col);
+            if !slim {
+                c.text(name, r(b.x + 40.0, b.y, b.w - 46.0, b.h), 14.0, active, Al::L, col);
+            }
+            y += 40.0;
+        }
+
+        let x = x0 + nav_w + gap;
+        let mut y = self.scroll_begin(c, area);
+        let title = SECTIONS.iter().find(|s| s.0 == self.section).map_or("", |s| s.2);
+        c.text(title, r(x, y, col, 36.0), 20.0, true, Al::L, TEXT);
+        y += 48.0;
+        match self.section {
+            Section::General => self.sec_general(c, x, &mut y, col),
+            Section::Hotkeys => self.sec_hotkeys(c, x, &mut y, col),
+            Section::Video => self.sec_video(c, x, &mut y, col),
+            Section::Audio => self.sec_audio(c, x, &mut y, col),
+            Section::Storage => self.sec_storage(c, x, &mut y, col),
+            Section::Discord => self.sec_discord(c, x, &mut y, col),
+            Section::Notifications => self.sec_notifications(c, x, &mut y, col),
+            Section::Games => self.sec_games(c, x, &mut y, col),
+        }
+        self.scroll_end(c, area, y);
+    }
+
+    // ---------------------------------------------------------------- Sections
+
+    fn sec_general(&mut self, c: &mut Canvas, x: f32, y: &mut f32, w: f32) {
+        let s = &self.settings;
+        let rows = vec![
+            row("Navigation", "Down the left side, or along the top", Ctl::Choices(
+                vec![
+                    ("Sidebar".into(), s.sidebar && s.sidebar_wide, Action::SetSidebar(true, true)),
+                    ("Icons only".into(), s.sidebar && !s.sidebar_wide, Action::SetSidebar(true, false)),
+                    ("Top tabs".into(), !s.sidebar, Action::SetSidebar(false, s.sidebar_wide)),
+                ], None)),
+            row("Interface scale", format!("{}% now. Ctrl+plus and Ctrl+minus work anywhere", (self.effective_scale() * 100.0).round() as u32), Ctl::Choices(
+                choices(&UI_SCALES, s.ui_scale, Action::SetUiScale),
+                Some((Field::Scale, other(&UI_SCALES, s.ui_scale, "%"), "Type any scale from 75 to 250")))),
+        ];
+        self.group(c, x, y, w, "Appearance", rows);
+
+        let label = match &self.update_state {
+            update::State::Asking => "Checking...".into(),
+            update::State::Newest => "Up to date".into(),
+            update::State::Failed => "Failed, try again".into(),
+            update::State::New(v) => format!("Install v{v}"),
+            update::State::Loading(v, _) => format!("Downloading v{v}..."),
+            update::State::Unknown => "Check now".into(),
+        };
+        let new = matches!(self.update_state, update::State::New(_));
+        let act = if new { Action::InstallUpdate } else { Action::CheckUpdate };
+        let rows = vec![
+            row("Start on login", "Runs the replay buffer in the background", Ctl::Toggle(self.autostart, Action::ToggleAutostart)),
+            row("Check for updates", "Looks for new versions and game names once a day", Ctl::Toggle(self.settings.updates, Action::ToggleUpdates)),
+            row("Version", format!("Quantize {}", update::VERSION), Ctl::Buttons(vec![(label, Some(icons::DOWNLOAD), act, new)])),
+        ];
+        self.group(c, x, y, w, "Startup & updates", rows);
+
+        let rows = vec![
+            row("Diagnostic log", "Notes faults and changes, for bug reports", Ctl::Toggle(self.settings.log, Action::ToggleLog)),
+            row("Log folder", "", Ctl::Buttons(vec![("Open".into(), Some(icons::FOLDER), Action::OpenLogFolder, false)])),
+        ];
+        self.group(c, x, y, w, "Troubleshooting", rows);
+    }
+
+    fn sec_hotkeys(&mut self, c: &mut Canvas, x: f32, y: &mut f32, w: f32) {
+        let keys = self.settings.keys();
+        let many = keys.len() > 1;
+        let mut rows: Vec<Row> = keys.iter().enumerate().map(|(i, k)| {
+            row("Save clip", format!("The last {}", length_name(k.seconds)), Ctl::Key {
+                name: k.name(),
+                listen: self.listening_key == Some(Some(i)),
+                act: Action::KeyListen(i),
+                length: Some((i, k.seconds)),
+                remove: many.then_some(Action::KeyRemove(i)),
+            })
+        }).collect();
+        if keys.len() < KEYS {
+            rows.push(row("Another length", format!("Up to {KEYS} keys, each with its own clip length"), Ctl::Buttons(vec![("Add hotkey".into(), Some(icons::PLUS), Action::KeyAdd, false)])));
+        }
+        self.group(c, x, y, w, "Instant replay", rows);
+        if keys.iter().any(|k| k.is_mouse()) && app::mouse_needs_input_group() {
+            c.text("Mouse buttons need access to input devices: sudo usermod -aG input $USER, then log in again.", r(x, *y - 14.0, w, 20.0), 12.5, false, Al::L, RED);
+            *y += 20.0;
+        }
+
+        let rec = self.settings.record();
+        let rows = vec![row("Start / stop recording", "Records until you press it again", Ctl::Key {
+            name: rec.map_or("Not set".into(), |k| k.name()),
+            listen: self.listening_key == Some(None),
+            act: Action::RecordKeyListen,
+            length: None,
+            remove: rec.map(|_| Action::RecordKeyClear),
+        })];
+        self.group(c, x, y, w, "Continuous recording", rows);
+    }
+
+    fn sec_video(&mut self, c: &mut Canvas, x: f32, y: &mut f32, w: f32) {
+        let s = &self.settings;
+        let presets: Vec<Choice> = PRESETS.iter().map(|&(id, name, h, fps, q)| (name.to_string(), (s.height, s.fps, s.quality) == (h, fps, q), Action::Preset(id))).collect();
+        let any = presets.iter().any(|p| p.1);
+        let rows = vec![
+            row("Preset", if any { "Sets the three values below" } else { "Your own values" }, Ctl::Choices(presets, None)),
+            row("Resolution", "Lines of the video. Never larger than the screen", Ctl::Choices(
+                choices(&HEIGHTS, s.height, Action::SetHeight),
+                Some((Field::Height, other(&HEIGHTS, s.height, "p"), "Type any height, for example 900")))),
+            row("Frame rate", "Frames per second, 10 to 240", Ctl::Choices(
+                choices(&RATES, s.fps, Action::SetFps),
+                Some((Field::Fps, other(&RATES, s.fps, " fps"), "Type any frame rate from 10 to 240")))),
+            row("Quality", "Higher looks better and makes larger files", Ctl::Slider(
+                (s.quality as f32 - 1.0) / 99.0, Action::QualitySlider, Field::Quality, s.quality.to_string(), "Type a quality from 1 to 100")),
+        ];
+        self.group(c, x, y, w, "Quality", rows);
+
+        let now = if self.settings.screen.is_empty() {
+            "Automatic".into()
+        } else {
+            self.screens.iter().find(|m| m.id == self.settings.screen).map_or(self.settings.screen.clone(), screen_name)
+        };
+        let mut rows = vec![row("Screen", "Automatic follows the screen with the game", Ctl::Select(Menu::Screen, icons::DEVICE_DESKTOP, now, "Choose the screen to record"))];
+        if std::env::var("WAYLAND_DISPLAY").map_or(false, |v| !v.is_empty()) {
+            rows.push(row("Wayland permission", "Opens the system dialog that picks what is shared", Ctl::Buttons(vec![("Choose again".into(), Some(icons::REFRESH), Action::ResetWaylandScreen, false)])));
+        }
+        rows.push(row("Keep replay on disk", "Uses less RAM, but writes to the drive all the time", Ctl::Toggle(self.settings.disk, Action::ToggleDisk)));
+        self.group(c, x, y, w, "Capture", rows);
+        self.note(c, x, y, w, "Changes to quality or replay storage restart the replay buffer, so what it holds is lost.");
+    }
+
+    fn sec_audio(&mut self, c: &mut Canvas, x: f32, y: &mut f32, w: f32) {
+        let named = |list: &[(String, String)], id: &str| {
+            if id.is_empty() { "Same as system".to_string() } else { list.iter().find(|d| d.0 == id).map_or(id.to_string(), |d| d.1.clone()) }
+        };
+        let s = &self.settings;
+        let n = (s.audio_tracks as usize).min(crate::audio::MAX_PARTS);
+        let volume = |name: &str| row(name, "", Ctl::Slider(s.mic_volume as f32 / 200.0, Action::MicVolSlider, Field::MicVolume, format!("{}%", s.mic_volume), "Type a volume from 0 to 200"));
+
+        let counts = (0..=crate::audio::MAX_PARTS as u32).map(|i| (if i == 0 { "Auto".to_string() } else { i.to_string() }, s.audio_tracks == i, Action::SetAudioTracks(i))).collect();
+        let info = match n {
+            0 => "Auto splits game, voice chat and microphone",
+            1 => "One track with the sound you choose",
+            _ => "Your own tracks, and one with everything",
+        };
+        let mut groups = vec![("Tracks", vec![row("Audio tracks", info, Ctl::Choices(counts, None))])];
+        if n == 0 {
+            let split = s.desktop_audio && s.sound_device.is_empty();
+            let (state, col) = if split { ("On", GREEN) } else { ("Off", AMBER) };
+            let why = if split { "You can turn voice chat down later in the editor" } else { "Needs desktop sound, with the device on \"Same as system\"" };
+            groups[0].1.push(row("Voice chat on its own track", why, Ctl::Value(state.into(), col)));
+            groups.push(("Desktop", vec![
+                row("Record desktop & games", "", Ctl::Toggle(s.desktop_audio, Action::ToggleDesktopAudio)),
+                row("Sound device", "", Ctl::Select(Menu::Sound, icons::VOLUME, named(&self.out_devs, &s.sound_device), "Choose which output to record")),
+            ]));
+            groups.push(("Microphone", vec![
+                row("Record microphone", "", Ctl::Toggle(s.mic, Action::ToggleMic)),
+                row("Input device", "", Ctl::Select(Menu::Mic, icons::MICROPHONE, named(&self.mic_devs, &s.mic_device), "Choose which microphone to record")),
+                volume("Volume"),
+            ]));
+        } else {
+            let specs = &s.track_devices[..n];
+            let mut rows: Vec<Row> = specs.iter().enumerate().map(|(i, spec)| {
+                let (label, icon) = self.track_spec_display(spec);
+                row(format!("Track {}", i + 1), "", Ctl::Select(Menu::Track(i), icon, label, "Choose an output, voice chat or a microphone"))
+            }).collect();
+            if specs.iter().any(|t| t.starts_with("mic:")) {
+                rows.push(volume("Microphone volume"));
+            }
+            groups.push(("Sources", rows));
+        }
+        for (title, rows) in groups {
+            self.group(c, x, y, w, title, rows);
+        }
+        self.note(c, x, y, w, "Changes to devices or tracks restart the replay buffer, so what it holds is lost.");
+    }
+
+    fn sec_storage(&mut self, c: &mut Canvas, x: f32, y: &mut f32, w: f32) {
+        let s = &self.settings;
+        let rows = vec![
+            row("Save folder", s.folder.display().to_string(), Ctl::Buttons(vec![("Browse".into(), Some(icons::FOLDER), Action::BrowseFolder, false)])),
+            row("Folder for each game", "", Ctl::Toggle(s.folders, Action::ToggleFolders)),
+            row("Storage limit", "The oldest clips go to the trash. Favorites stay", Ctl::Choices(
+                choices(&tidy::LIMITS, s.limit_gb, Action::SetLimitGb),
+                Some((Field::LimitGb, other(&tidy::LIMITS, s.limit_gb, " GB"), "Type any limit in GB, 0 turns it off")))),
+        ];
+        let (text, on) = settings::name_parts(&s.name);
+        let parts = ["Game", "Date", "Time"].iter().enumerate().map(|(i, n)| (n.to_string(), on[i], Action::ToggleNameToken(i))).collect();
+        let game = "Counter-Strike 2";
+        let example = settings::clip_name(&s.name, Some(game), settings::LocalTime::now(), s.date);
+        let example = if s.folders { format!("{game}/{example}.mp4") } else { format!("{example}.mp4") };
+        let date = DATES.get(s.date as usize).copied().unwrap_or(DATES[0]).to_string();
+        let rows2 = vec![
+            row("Parts of the name", "Turn each one on or off", Ctl::Choices(parts, None)),
+            row("Your own text", "Goes in front", Ctl::Input(Field::NameText, text, "Type text for the start of each name")),
+            row("Date format", "", Ctl::Select(Menu::Date, icons::CALENDAR, date, "Choose how dates look")),
+            row("Example", "", Ctl::Value(example, SUB)),
+        ];
+        self.group(c, x, y, w, "Storage", rows);
+        self.group(c, x, y, w, "Clip names", rows2);
+    }
+
+    fn sec_discord(&mut self, c: &mut Canvas, x: f32, y: &mut f32, w: f32) {
+        let s = &self.settings;
+        let rows = vec![
+            row("Upload limit", "\"Copy for Discord\" makes clips fit this size", Ctl::Choices(
+                choices(&share::LIMITS, s.discord_mb, Action::SetDiscordMb),
+                Some((Field::DiscordMb, other(&share::LIMITS, s.discord_mb, " MB"), "Type any size from 5 to 500 MB")))),
+            row("Rich Presence", "Shows the game you play in your status", Ctl::Toggle(s.discord, Action::ToggleDiscord)),
+        ];
+        self.group(c, x, y, w, "", rows);
+    }
+
+    fn sec_notifications(&mut self, c: &mut Canvas, x: f32, y: &mut f32, w: f32) {
+        let s = &self.settings;
+        let corners = CORNERS.iter().enumerate().map(|(i, n)| (n.to_string(), s.corner == i as u32, Action::SetCorner(i as u32))).collect();
+        let rows = vec![
+            row("Popup after a save", "", Ctl::Toggle(s.popup, Action::TogglePopup)),
+            row("Popup corner", "", Ctl::Choices(corners, None)),
+            row("Sound after a save", "", Ctl::Toggle(s.sound, Action::ToggleSound)),
+        ];
+        self.group(c, x, y, w, "", rows);
+    }
+
+    fn sec_games(&mut self, c: &mut Canvas, x: f32, y: &mut f32, w: f32) {
+        let mut rows = vec![row("Missing game", "Start it first, then pick it from the running programs", Ctl::Buttons(vec![
+            (if self.add_game_open { "Close" } else { "Add game" }.into(), Some(if self.add_game_open { icons::X } else { icons::PLUS }), Action::ToggleAddGameMenu, false)]))];
+        rows.extend(self.settings.games.iter().enumerate().map(|(i, (exe, name))| {
+            row(name.clone(), exe.clone(), Ctl::Buttons(vec![("Remove".into(), Some(icons::TRASH), Action::RemoveGame(i), false)]))
+        }));
+        self.group(c, x, y, w, "Your games", rows);
+        if self.add_game_open {
+            let mut rows: Vec<Row> = self.running_apps.iter().map(|(exe, name)| {
+                row(name.clone(), exe.clone(), Ctl::Buttons(vec![("Add".into(), Some(icons::PLUS), Action::AddRunningGame(exe.clone(), name.clone()), false)]))
+            }).collect();
+            if rows.is_empty() {
+                rows.push(row("No other programs are running", "", Ctl::Value(String::new(), SUB)));
+            }
+            self.group(c, x, y, w, "Running now", rows);
+        }
+    }
+
+    // ---------------------------------------------------------------- Recorder stats
+
+    pub(super) fn draw_values(&mut self, c: &mut Canvas, area: R) {
+        let w = (area.w - 2.0 * PAD).min(760.0);
+        let x = area.x + ((area.w - w) * 0.5).floor();
+        let mut y = self.scroll_begin(c, area);
+
+        let text = self.stats_text.clone();
+        let map: HashMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).collect();
+        let get = |k: &str| map.get(k).copied().unwrap_or("—");
+        let size = |k: &str| map.get(k).and_then(|v| v.parse().ok()).map_or("—".to_string(), size_name);
+        let rate = map.get("limit").and_then(|v| v.parse::<f64>().ok()).map_or("—".to_string(), |v| format!("{:.1} Mbit/s", v / 1e6));
+        let replay = if get("disk") == "1" { format!("{} on disk, {} in RAM", size("ring"), size("ram")) } else { format!("{} in RAM", size("ram")) };
+        let val = |name: &str, v: String| row(name, "", Ctl::Value(v, TEXT));
+        let groups = [
+            ("Video", vec![
+                val("Encoder", get("encoder").into()),
+                val("Conversion", get("conversion").into()),
+                val("Screen", get("screen").into()),
+                val("Source", get("source").into()),
+                val("Output", get("video").into()),
+                val("Bitrate target", rate),
+            ]),
+            ("Health", vec![
+                val("Frames / late", format!("{} / {}", get("frames"), get("late"))),
+                val("New images / encoded", format!("{} / {}", get("images"), get("encoded"))),
+                val("Capture lost", get("lost").into()),
+                val("Replay buffer", replay),
+                val("Last save", format!("{} ms, {}", get("saved_ms"), size("saved_bytes"))),
+            ]),
+            ("Audio", vec![
+                val("Tracks", format!("{}, {}", get("tracks"), size("sound"))),
+                val("Devices", format!("{} | {}", get("dev0"), get("dev1"))),
+                val("Opens / resyncs", format!("{} / {}", get("opens"), get("jumps"))),
+            ]),
+        ];
+        for (title, rows) in groups {
+            self.group(c, x, &mut y, w, title, rows);
+        }
+        self.scroll_end(c, area, y);
+    }
+
+    // ---------------------------------------------------------------- Layout
+
+    /// Start a page that scrolls. Returns the place of its first line.
+    fn scroll_begin(&mut self, c: &mut Canvas, area: R) -> f32 {
+        let view = area.grow(-1.0);
+        c.set_clip(Some(view));
+        self.hit_clip = Some(view);
+        area.y + PAD - self.set_scroll.round()
+    }
+
+    /// `y` is where the content ends, with the space below its last card.
+    fn scroll_end(&mut self, c: &mut Canvas, area: R, y: f32) {
+        c.set_clip(None);
+        self.hit_clip = None;
+        let max = (y + self.set_scroll.round() - area.bottom()).max(0.0);
+        self.set_max_scroll = max;
+        self.set_scroll_target = self.set_scroll_target.clamp(0.0, max);
+        self.set_scroll = self.set_scroll.clamp(0.0, max);
+        self.scrollbar(c, r(area.right() - 10.0, area.y + 10.0, 6.0, area.h - 20.0), area.h, self.set_scroll, max, Action::ScrollBarSet);
+    }
+
+    fn note(&mut self, c: &mut Canvas, x: f32, y: &mut f32, w: f32, text: &str) {
+        c.text(text, r(x, *y - 12.0, w, 18.0), 12.5, false, Al::L, DIM);
+        *y += 18.0;
+    }
+
+    /// A card with rows, below its title.
+    fn group(&mut self, c: &mut Canvas, x: f32, y: &mut f32, w: f32, title: &str, rows: Vec<Row>) {
+        if !title.is_empty() {
+            c.text(title, r(x, *y, w, 18.0), 13.0, true, Al::L, SUB);
+            *y += 26.0;
+        }
+        // A control that leaves no room for the name goes below it.
+        let sized: Vec<(Row, f32, bool, f32)> = rows.into_iter().map(|row| {
+            let cw = self.ctl_w(c, &row.ctl);
+            let nw = c.measure(&row.name, 14.0, false).max(c.measure(&row.info, 12.5, false).min(170.0));
+            let below = !matches!(row.ctl, Ctl::Value(..)) && cw + nw + 2.0 * INSET + 16.0 > w;
+            let base = if matches!(row.ctl, Ctl::Value(..)) && row.info.is_empty() { ROW_THIN } else { ROW };
+            (row, cw, below, if below { base + CTL + 6.0 } else { base })
+        }).collect();
+        let card = r(x, *y, w, sized.iter().map(|s| s.3).sum());
+        c.fill(card, 10.0, C(0x171717, 1.0));
+        c.ring(card.grow(-0.5), 9.5, wa(0.07), 1.0);
+        let last = sized.len() - 1;
+        for (i, (row, cw, below, h)) in sized.into_iter().enumerate() {
+            let inner = r(x + INSET, *y, w - 2.0 * INSET, h);
+            let base = if below { h - CTL - 6.0 } else { h };
+            let cw = cw.min(inner.w);
+            let tw = if below { inner.w } else if matches!(row.ctl, Ctl::Value(..)) { (inner.w * 0.6).min(inner.w - 60.0) } else { inner.w - cw - 16.0 };
+            if row.info.is_empty() {
+                c.text(&row.name, r(inner.x, inner.y, tw, base), 14.0, false, Al::L, TEXT);
+            } else {
+                let top = inner.y + (base - 37.0) * 0.5;
+                c.text(&row.name, r(inner.x, top, tw, 20.0), 14.0, false, Al::L, TEXT);
+                c.text(&row.info, r(inner.x, top + 20.0, tw, 17.0), 12.5, false, Al::L, SUB);
+            }
+            let b = if below {
+                r(inner.x, inner.y + base - 6.0, cw, CTL)
+            } else {
+                r(inner.right() - cw, inner.y + (h - CTL) * 0.5, cw, CTL)
+            };
+            self.draw_ctl(c, b, inner, row.ctl);
+            *y += h;
+            if i < last {
+                c.fill(r(x + INSET, *y - 0.5, w - 2.0 * INSET, 1.0), 0.0, wa(0.06));
+            }
+        }
+        *y += PAD;
+    }
+
+    fn ctl_w(&self, c: &Canvas, ctl: &Ctl) -> f32 {
+        match ctl {
+            Ctl::Toggle(..) => 44.0,
+            Ctl::Choices(v, f) => self.segments_w(c, v) + if f.is_some() { 8.0 + FIELD_W } else { 0.0 },
+            Ctl::Slider(..) => SLIDER_W + 16.0 + FIELD_W,
+            Ctl::Select(..) | Ctl::Input(..) => SELECT_W,
+            Ctl::Buttons(v) => v.iter().map(|b| self.btn_w(c, &b.0, b.1.is_some()) + 8.0).sum::<f32>() - 8.0,
+            Ctl::Value(t, _) => c.measure(t, 12.5, true),
+            Ctl::Key { length, remove, .. } => KEY_W + if length.is_some() { 140.0 + 16.0 + FIELD_W + 8.0 } else { 0.0 } + if remove.is_some() { 8.0 + CTL } else { 0.0 },
+        }
+    }
+
+    fn draw_ctl(&mut self, c: &mut Canvas, b: R, inner: R, ctl: Ctl) {
+        match ctl {
+            Ctl::Toggle(on, act) => self.toggle(c, r(b.x, b.y + (b.h - 24.0) * 0.5, b.w, 24.0), on, act),
+            Ctl::Choices(v, field) => {
+                let w = self.segments_w(c, &v);
+                self.segments(c, r(b.x, b.y, w, b.h), v);
+                if let Some((f, now, tip)) = field {
+                    let dim = now.is_none();
+                    self.field(c, r(b.x + w + 8.0, b.y, FIELD_W, b.h), f, now.as_deref().unwrap_or("Custom"), dim, tip);
+                }
+            }
+            Ctl::Slider(at, act, f, now, tip) => {
+                self.slider(c, r(b.x, b.y + (b.h - 14.0) * 0.5, b.w - 16.0 - FIELD_W, 14.0), at, act, None);
+                self.field(c, r(b.right() - FIELD_W, b.y, FIELD_W, b.h), f, &now, false, tip);
+            }
+            Ctl::Select(menu, icon, now, tip) => self.select(c, b, menu, Some(icon), &now, Some(tip)),
+            Ctl::Buttons(v) => {
+                let mut x = b.x;
+                for (label, icon, act, main) in v {
+                    let w = self.btn_w(c, &label, icon.is_some());
+                    self.btn(c, r(x, b.y, w, b.h), &label, icon, false, main, act);
+                    x += w + 8.0;
+                }
+            }
+            Ctl::Input(f, now, tip) => {
+                let dim = now.is_empty();
+                self.field(c, b, f, if dim { "None" } else { &now }, dim, tip);
+            }
+            Ctl::Value(t, col) => c.text(&t, r(inner.x + inner.w * 0.35, inner.y, inner.w * 0.65, inner.h), 12.5, true, Al::R, col),
+            Ctl::Key { name, listen, act, length, remove } => {
+                let mut x = b.x;
+                if let Some((i, sec)) = length {
+                    self.slider(c, r(x, b.y + (b.h - 14.0) * 0.5, 140.0, 14.0), settings::stop_place(sec), Action::KeyLengthSlider(i), None);
+                    x += 156.0;
+                    self.field(c, r(x, b.y, FIELD_W, b.h), Field::KeyLength(i), &fmt_len(sec), false, "Type any length: 45, 1:30 or 2 min");
+                    x += FIELD_W + 8.0;
+                }
+                let label = if listen { "Press a key..." } else { &name };
+                self.btn_tip(c, r(x, b.y, KEY_W, b.h), label, Some(icons::KEYBOARD), listen, false, act, Some("Click, then press a key or mouse button 3, 4 or 5"));
+                if let Some(act) = remove {
+                    self.btn_tip(c, r(x + KEY_W + 8.0, b.y, CTL, b.h), "", Some(icons::X), false, false, act, Some("Remove this key"));
+                }
+            }
+        }
+    }
+}

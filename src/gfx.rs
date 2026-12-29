@@ -952,7 +952,8 @@ impl Canvas {
             Al::C => sb.x + (sb.w - tw) * 0.5,
             Al::R => sb.x + sb.w - tw,
         };
-        let baseline_y = (sb.y + (sb.h + scaled.ascent() + scaled.descent()) * 0.5).round() as i32;
+        // The middle of the capital letters, not of the line, is in the middle of the box.
+        let baseline_y = (sb.y + (sb.h + (scaled.ascent() + scaled.descent()) * 0.9) * 0.5).round() as i32;
 
         let cr = ((c.0 >> 16) & 255) as u32;
         let cg = ((c.0 >> 8) & 255) as u32;
